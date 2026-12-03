@@ -1,0 +1,6 @@
+{
+  "name": "leifplanner-cockpit",
+  "version": "0.1.0",
+  "description": "Entwicklungs-Cockpit für den Leifplanner: Git, Testzentrale, Belegung und Abschluss-Hinweise als Seitenleiste und Leiste über der Eingabe.",
+  "types": "./types/index.d.ts"
+}

@@ -1,0 +1,13 @@
+{
+  "name": "claude-mods",
+  "description": "Claude-Code-Mods für die Leifplanner-Entwicklung",
+  "owner": {
+    "name": "leifsterman"
+  },
+  "plugins": [
+    {
+      "name": "leifplanner-cockpit",
+      "source": "./"
+    }
+  ]
+}
