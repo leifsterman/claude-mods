@@ -11,11 +11,14 @@ export const PRUEF_PANE = 'leifplanner-prueflauf'
 export const PRUEF_TITEL = 'Prüflauf'
 const BERICHTE = 'werkzeuge/berichte/pruefzentrale'
 const LOG_FENSTER = 24_000
+// Ohne neue Ausgabe so lange gilt ein lebender Runner als „hängt vielleicht“.
+export const STILL_MS = 10 * 60_000
+const FEHLER_ZEILE = /^\s*(✘|✖|not ok|FAIL|Error:|Test timeout)/
 
 export const prueflauf = atom(
   { plugin: 'leifplanner-cockpit', key: 'prueflauf' } as const,
   null,
-  { shape: 'prueflauf-1' },
+  { shape: 'prueflauf-2' },
 )
 
 // ---------- reine Auswertung ----------
@@ -64,6 +67,11 @@ export function schrittAus(p: Pflicht, b: Bericht | null, stand: string, laufend
   }
 }
 
+// Fehlerzeilen aus der Live-Ausgabe, neueste zuletzt.
+export function fehlerAus(zeilen: string[], max = 3): string[] {
+  return zeilen.filter(z => FEHLER_ZEILE.test(z)).map(z => z.trim()).slice(-max)
+}
+
 export function fortschritt(schritte: Schritt[]) {
   const automatisch = schritte.filter(s => s.status !== 'manuell')
   const fertig = automatisch.filter(s => ['bestanden', 'fehlgeschlagen', 'teilweise'].includes(s.status))
@@ -96,6 +104,7 @@ let ordner = ''
 let suche = 0
 let logGroesse = 0
 let logId = ''
+let logZeit = 0
 let beschaeftigt = false
 
 async function katalogVon($: Engine, wurzel: string): Promise<Pflicht[]> {
@@ -114,6 +123,23 @@ async function katalogVon($: Engine, wurzel: string): Promise<Pflicht[]> {
   return liste
 }
 
+// Lebt der Prozess aus runner.lock noch? Ergebnis 30 s je PID gemerkt.
+const lebtCache = new Map<number, { lebt: boolean; zeit: number }>()
+async function prozessLebt($: Engine, pid: number | undefined, t: number): Promise<boolean> {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return true
+  const da = lebtCache.get(pid)
+  if (da && t - da.zeit < 30_000) return da.lebt
+  const r = await $.process
+    .run(
+      ['node', '-e', `try{process.kill(${pid},0)}catch(e){process.exit(e.code==='EPERM'?0:1)}`],
+      { timeoutMs: 10000 },
+    )
+    .catch(() => null)
+  const lebt = r === null ? true : r.exitCode === 0
+  lebtCache.set(pid, { lebt, zeit: t })
+  return lebt
+}
+
 async function lockVon($: Engine, wurzel: string) {
   try {
     return JSON.parse(await $.fs.read(`${wurzel}/${BERICHTE}/runner.lock`)) as { werkzeug?: string; start?: string; pid?: number }
@@ -126,23 +152,26 @@ async function lockVon($: Engine, wurzel: string) {
 // wird höchstens alle 2 Minuten neu gelesen; dazwischen nur runner.lock.
 let worktrees: string[] = []
 let worktreesZeit = 0
-async function suchen($: Engine, t: number): Promise<void> {
-  if (!worktrees.length || t - worktreesZeit > 120_000) {
+async function suchen($: Engine, jetzt: number): Promise<void> {
+  if (!worktrees.length || jetzt - worktreesZeit > 120_000) {
     const r = await $.process.run(['git', 'worktree', 'list', '--porcelain'], { timeoutMs: 15000 }).catch(() => null)
     if (r) {
       worktrees = worktreesAus(r.stdout)
-      worktreesZeit = t
+      worktreesZeit = jetzt
     }
   }
   const kandidaten = worktrees
   let bester = ''
   let besterStart = -1
+  const t = await $.clock.now()
   for (const w of kandidaten) {
     const lock = await lockVon($, w)
     const start = Date.parse(lock?.start ?? '') || 0
-    if (lock && start > besterStart) {
+    // Lebende Runner vor verwaisten Sperren alter Abstürze.
+    const wert = lock ? start + ((await prozessLebt($, lock.pid, t)) ? 1e15 : 0) : -1
+    if (lock && wert > besterStart) {
       bester = w
-      besterStart = start
+      besterStart = wert
     }
   }
   if (bester && bester !== ordner) {
@@ -156,6 +185,7 @@ async function logLesen($: Engine, id: string): Promise<string[] | null> {
   const pfad = `${ordner}/${BERICHTE}/${id}.log`
   const st = await $.fs.stat(pfad).catch(() => null)
   if (!st) return null
+  if (id !== logId || st.size !== logGroesse) logZeit = st.mtimeMs || 0
   if (id === logId && st.size === logGroesse) return null
   const offset = Math.max(0, st.size - LOG_FENSTER)
   const text = await $.fs.read(pfad, { offset, length: st.size - offset }).catch(() => '')
@@ -177,10 +207,20 @@ export async function prueflaufAktualisieren($: Engine, auftrag: Auftrag = {}): 
       await suchen($, t)
     }
     if (!ordner) return
-    const lock = await lockVon($, ordner)
+    const lockRoh = await lockVon($, ordner)
+    const verwaist = lockRoh !== null && !(await prozessLebt($, lockRoh.pid, t))
+    const lock = verwaist ? null : lockRoh
     const vorherKurz = await read($, prueflauf)
     // Kein Runner, nichts Neues: Berichte und Katalog nicht erneut lesen.
-    if (!lock && !auftrag.erzwingen && vorherKurz && !vorherKurz.aktiv && vorherKurz.ordner === ordner) return
+    if (
+      !lock &&
+      !auftrag.erzwingen &&
+      vorherKurz &&
+      !vorherKurz.aktiv &&
+      vorherKurz.ordner === ordner &&
+      vorherKurz.verwaist === verwaist
+    )
+      return
     const pflicht = await katalogVon($, ordner)
     const berichte = new Map<string, Bericht>()
     await Promise.all(
@@ -193,13 +233,18 @@ export async function prueflaufAktualisieren($: Engine, auftrag: Auftrag = {}): 
       }),
     )
     const laufend = lock?.werkzeug ?? ''
+    const abgebrochen = verwaist ? (lockRoh?.werkzeug ?? '') : ''
     const aktuell = laufend ? berichte.get(laufend) : undefined
     const vorher = await read($, prueflauf)
     const stand = aktuell?.stand || (vorher?.ordner === ordner ? vorher.stand : '') || ''
-    const schritte = pflicht.map(p => schrittAus(p, berichte.get(p.id) ?? null, stand, laufend))
+    const schritte = pflicht.map(p => {
+      const sch = schrittAus(p, berichte.get(p.id) ?? null, stand, laufend)
+      return p.id === abgebrochen && sch.status !== 'bestanden' ? { ...sch, status: 'abgebrochen' as const } : sch
+    })
     // Live-Ausgabe: laufende Prüfung, sonst die zuletzt beendete.
     const zuletzt = [...schritte].filter(s => s.lauf).sort((a, b) => (b.ende ?? 0) - (a.ende ?? 0))
-    const quelle = aktuell?.id || zuletzt[0]?.lauf || ''
+    const quelle =
+      aktuell?.id || (abgebrochen ? berichte.get(abgebrochen)?.id : '') || zuletzt[0]?.lauf || ''
     const neueZeilen = quelle ? await logLesen($, quelle) : null
     // Rote Zeilen der fehlgeschlagenen Prüfungen (✘ …), höchstens 4 je Prüfung.
     const rot: Record<string, string[]> = {}
@@ -210,7 +255,7 @@ export async function prueflaufAktualisieren($: Engine, auftrag: Auftrag = {}): 
         continue
       }
       const text = await $.fs.read(`${ordner}/${BERICHTE}/${s.lauf}.log`).catch(() => '')
-      rot[s.id] = logZeilen(text, 2000).filter(z => /^\s*(✘|✖|not ok|FAIL|Error:)/.test(z)).slice(0, 4)
+      rot[s.id] = logZeilen(text, 2000).filter(z => FEHLER_ZEILE.test(z)).slice(0, 4)
     }
     const neu: Prueflauf = {
       ordner,
@@ -223,9 +268,14 @@ export async function prueflaufAktualisieren($: Engine, auftrag: Auftrag = {}): 
       log: neueZeilen ?? (vorher?.ordner === ordner && vorher.logVon === quelle ? vorher.log : []),
       rot,
       geholt: t,
+      verwaist,
+      abgebrochen,
+      lockStart: Date.parse(lockRoh?.start ?? '') || 0,
+      logZeit,
     }
     await update($, prueflauf, () => neu)
     const f = fortschritt(schritte)
+    if (vorher?.aktiv && verwaist) $.ui.status(undefined)
     if (neu.aktiv) $.ui.status(`🧪 Prüflauf ${f.fertig}/${f.gesamt}${f.rot ? ` · ${f.rot} rot` : ''} · ${laufend}`)
   } finally {
     beschaeftigt = false
@@ -242,6 +292,14 @@ const ZEICHEN: Record<Schritt['status'], [string, string]> = {
   offen: ['·', 'subtle'],
   veraltet: ['○', 'subtle'],
   manuell: ['✋', 'subtle'],
+  abgebrochen: ['⊘', 'error'],
+}
+
+function datumKurz(ms: number): string {
+  if (!ms) return '?'
+  const d = new Date(ms)
+  const zwei = (n: number) => String(n).padStart(2, '0')
+  return `${zwei(d.getDate())}.${zwei(d.getMonth() + 1)}. ${zwei(d.getHours())}:${zwei(d.getMinutes())}`
 }
 
 export const registerPrueflauf: Register = on => {
@@ -268,25 +326,64 @@ export const registerPrueflauf: Register = on => {
     const zeilenPlatz = Math.max(6, (e.viewport?.rows ?? 40) - p.schritte.length - 14)
     const kurzOrdner = p.ordner.split(/[\\/]/).slice(-2).join('/')
     const laufendSchritt = p.schritte.find(s => s.status === 'laeuft')
+    const still = p.aktiv && p.logZeit > 0 && jetzt - p.logZeit > STILL_MS
+    const neueFehler = fehlerAus(p.log)
+    const gesamtDauer = p.schritte.reduce((n, s) => n + (s.dauerMs ?? 0), 0)
+    const kopf = p.verwaist
+      ? '🧪 Prüflauf abgebrochen'
+      : p.aktiv
+        ? still
+          ? '🧪 Prüflauf läuft, still'
+          : '🧪 Prüflauf läuft'
+        : f.rot
+          ? '🧪 Prüflauf beendet, rot'
+          : '🧪 Prüflauf'
+    const rahmen = p.verwaist || f.rot ? 'error' : p.aktiv ? 'warning' : 'success'
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box flexDirection="column" borderStyle="round" borderColor={p.aktiv ? (f.rot ? 'error' : 'warning') : f.rot ? 'error' : 'success'} paddingX={1}>
+        <Box flexDirection="column" borderStyle="round" borderColor={rahmen} paddingX={1}>
           <Box flexDirection="row" justifyContent="space-between">
-            <Text bold>{p.aktiv ? '🧪 Prüflauf läuft' : f.rot ? '🧪 Prüflauf beendet, rot' : '🧪 Prüflauf'}</Text>
+            <Text bold color={p.verwaist ? 'error' : undefined}>{kopf}</Text>
             <Text dimColor>{kurzOrdner}</Text>
           </Box>
           <Text>
-            <Text color={f.rot ? 'error' : 'success'}>{balken(f.gesamt ? f.fertig / f.gesamt : 0)}</Text>
+            <Text color={f.rot || p.verwaist ? 'error' : 'success'}>{balken(f.gesamt ? f.fertig / f.gesamt : 0)}</Text>
             <Text bold> {f.fertig}/{f.gesamt}</Text>
             {f.rot > 0 && <Text color="error"> · {f.rot} rot</Text>}
+            {gesamtDauer > 0 && <Text dimColor> · {dauerText(gesamtDauer)} gesamt</Text>}
           </Text>
-          {laufendSchritt ? (
+          {p.verwaist ? (
+            <Box flexDirection="column">
+              <Text color="error">
+                ⊘ {p.abgebrochen || 'Prüfung'} lief, als der Runner endete (Start {datumKurz(p.lockStart)}).
+              </Text>
+              <Text dimColor>Kein Prozess mehr da. Der nächste Prüflauf räumt runner.lock selbst auf.</Text>
+            </Box>
+          ) : laufendSchritt ? (
             <Text color="warning">
               ▶ {laufendSchritt.titel} · {dauerText(jetzt - (p.laufStart || laufendSchritt.start || jetzt))}
             </Text>
           ) : (
             <Text dimColor>{p.aktiv ? 'Runner aktiv …' : 'Kein Runner aktiv.'}</Text>
+          )}
+          {still && (
+            <Text color="warning">
+              ⏸ Seit {dauerText(jetzt - p.logZeit)} keine neue Ausgabe. Hängt die Prüfung?
+            </Text>
+          )}
+          {neueFehler.length > 0 && (
+            <Box flexDirection="column">
+              <Text color="error" bold>
+                {neueFehler.length} Fehler in der Ausgabe{p.aktiv ? ' bisher' : ''}
+              </Text>
+              {neueFehler.map(z => (
+                <Text color="error" wrap="truncate-end">
+                  {'  '}
+                  {z}
+                </Text>
+              ))}
+            </Box>
           )}
         </Box>
 
@@ -303,7 +400,9 @@ export const registerPrueflauf: Register = on => {
                     ? 'alter Stand'
                     : s.status === 'manuell'
                       ? 'manuell'
-                      : ''
+                      : s.status === 'abgebrochen'
+                        ? 'abgebrochen'
+                        : ''
             return (
               <Box flexDirection="column">
                 <Box flexDirection="row" justifyContent="space-between">
@@ -326,7 +425,8 @@ export const registerPrueflauf: Register = on => {
 
         <Box flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
           <Text bold>
-            Live-Ausgabe{laufendSchritt ? `: ${laufendSchritt.id}` : ''}
+            {p.aktiv ? 'Live-Ausgabe' : 'Letzte Ausgabe'}
+            {laufendSchritt ? `: ${laufendSchritt.id}` : p.abgebrochen ? `: ${p.abgebrochen}` : ''}
           </Text>
           {p.log.length === 0 ? (
             <Text dimColor>Noch keine Ausgabe.</Text>

@@ -4,6 +4,7 @@ import { expect, test } from 'claude-code/testing'
 import {
   belegungAuswerten,
   doppelte,
+  empfehlungAuswerten,
   gitAuswerten,
   hinweise,
   testzentraleAuswerten,
@@ -20,6 +21,14 @@ const GIT = [
 const STATUS = JSON.stringify({
   zaehl: { 'nicht-ausgefuehrt': 111, bestanden: 2, fehlgeschlagen: 8, veraltet: 7 },
   fehler: ['e2e:kern', 'ui:navigation'],
+})
+
+const VORSCHLAG = JSON.stringify({
+  geaendert: 3,
+  vorschlag: ['geaendert', 'ui:ziele'],
+  gruende: {},
+  fehlend: ['ui:ziele'],
+  luecken: ['anwendung/js/neu.js'],
 })
 
 const BELEGUNG = JSON.stringify({
@@ -57,6 +66,7 @@ test('Hinweise nennen Überschneidung, SW-Cache, Changelog, rote und fehlende Te
     ...gitAuswerten(GIT),
     tests: testzentraleAuswerten(STATUS),
     nodeLauf: { zeit: '2026-11-25T10:00:00.000Z', erfolgreich: true, bestanden: 5, fehlgeschlagen: 0 },
+    empfehlung: null,
     problem: '',
   }
   const liste = hinweise(stand, Date.parse('2026-11-25T11:00:00.000Z'), null, belegungAuswerten(BELEGUNG))
@@ -69,6 +79,13 @@ test('Hinweise nennen Überschneidung, SW-Cache, Changelog, rote und fehlende Te
 
   const getestet = hinweise(stand, Date.parse('2026-11-25T09:00:00.000Z'), null)
   expect(getestet.some(h => h.includes('nicht getestet'))).toBe(false)
+
+  // Mit Empfehlung der Testzentrale zählt, ob die passenden Tests frisch grün sind.
+  const mitEmpfehlung = { ...stand, empfehlung: empfehlungAuswerten(VORSCHLAG) }
+  const l2 = hinweise(mitEmpfehlung, Date.parse('2026-11-25T11:00:00.000Z'), null)
+  expect(l2).toContain('1 passender Test ohne frischen grünen Lauf')
+  expect(l2.some(h => h.includes('nicht getestet'))).toBe(false)
+  expect(l2.some(h => h.startsWith('Ohne Oberflächentest: anwendung/js/neu.js'))).toBe(true)
 })
 
 test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', { timeoutMs: 30000 }, async ($, on) => {
@@ -80,8 +97,10 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
     const argv = e.argv.join(' ')
     const stdout = argv.startsWith('git')
       ? GIT
-      : argv.includes('testzentrale')
-        ? STATUS
+      : argv.includes('vorschlag')
+        ? VORSCHLAG
+        : argv.includes('testzentrale')
+          ? STATUS
         : BELEGUNG
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -111,7 +130,7 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
       },
     })
     expect((await ui.find({ type: 'Text', text: /profilbild-rick-rig/ }))?.text).toBe(
-      'profilbild-rick-rig · voraus 6, hinter 53',
+      '⎇ profilbild-rick-rig · voraus 6, hinter 53 · 3 geändert, 2 in anwendung/',
     )
     expect(await ui.find({ type: 'Text', text: /rot: e2e:kern/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /leifplanner 10 - Main/ })).toBeTruthy()
@@ -121,6 +140,10 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
     expect(await ui.find({ type: 'Text', text: /leifplanner 08 - Ruhig/ })).toBeFalsy()
     expect(await ui.find({ type: 'Button', key: 'ruhende' })).toBeTruthy()
     expect(await ui.find({ type: 'Button', key: 'ws-start' })).toBeTruthy()
+    // Empfehlung: passender Test ohne frischen Lauf, mit eigenem Startknopf.
+    expect((await ui.find({ type: 'Button', key: 'empfohlen' }))?.props.label).toBe('▶ ui:ziele starten')
+    expect(await ui.find({ type: 'Text', text: /○ ui:ziele/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /✗ Rot/ })).toBeTruthy()
     await ui.unmount()
   }
 })

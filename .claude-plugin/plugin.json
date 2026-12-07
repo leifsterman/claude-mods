@@ -1,6 +1,6 @@
 {
   "name": "leifplanner-cockpit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Entwicklungs-Cockpit für den Leifplanner: Git, Testzentrale, Belegung, Prüflauf, Plugin-Werkstatt und Git-Wächter als Seitenleiste und Leiste über der Eingabe.",
   "license": "MIT",
   "types": "./types/index.d.ts"

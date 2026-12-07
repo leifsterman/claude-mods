@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
-import type { Belegung, Instanz, Lauf, Nachricht, NodeLauf, Stand, TestStand } from '../types'
+import type { Belegung, Empfehlung, Instanz, Lauf, Nachricht, NodeLauf, Stand, TestStand } from '../types'
 import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
 import { beurteilen } from './waechter'
 import {
@@ -22,7 +22,7 @@ const PANE = 'leifplanner-cockpit'
 const TITEL = 'Leifplanner-Cockpit'
 
 const stand = atom({ plugin: 'leifplanner-cockpit', key: 'stand' } as const, null, {
-  shape: 'stand-2',
+  shape: 'stand-3',
 })
 const lauf = atom({ plugin: 'leifplanner-cockpit', key: 'lauf' } as const, null, {
   shape: 'lauf-1',
@@ -34,7 +34,7 @@ const belegung = atom(
 )
 // Derselbe Zustand wie in prueflauf.tsx (gleiche Referenz und Form).
 const prueflauf = atom({ plugin: 'leifplanner-cockpit', key: 'prueflauf' } as const, null, {
-  shape: 'prueflauf-1',
+  shape: 'prueflauf-2',
 })
 // Ausgeblendet wird der Hinweis, der beim Klick oben stand; ein neuer zeigt sich wieder.
 const bandAus = atom({ plugin: 'leifplanner-cockpit', key: 'bandAus' } as const, '')
@@ -52,10 +52,10 @@ const letzteAenderung = atom(
 )
 
 const LAEUFE: Record<string, { titel: string; argv: string[] }> = {
-  auto: { titel: 'Testzentrale auto', argv: ['node', 'werkzeuge/testzentrale.mjs', 'auto'] },
+  auto: { titel: 'Testzentrale auto', argv: ['node', 'werkzeuge/testzentrale.mjs', 'auto', '--alle'] },
   schnell: {
     titel: 'Testzentrale schnell',
-    argv: ['node', 'werkzeuge/testzentrale.mjs', 'auto', '--schnell'],
+    argv: ['node', 'werkzeuge/testzentrale.mjs', 'auto', '--alle', '--schnell'],
   },
   node: {
     titel: 'Node-Tests (geändert)',
@@ -129,6 +129,18 @@ function anzahl(wert: unknown): number {
   return 0
 }
 
+// `testzentrale.mjs vorschlag --json --alle`: passende Tests für alle
+// geänderten Dateien, davon ohne frischen grünen Lauf, Dateien ohne UI-Test.
+export function empfehlungAuswerten(text: string): Empfehlung | null {
+  try {
+    const j = JSON.parse(text) as { vorschlag?: unknown; fehlend?: unknown; luecken?: unknown }
+    const liste = (x: unknown) => (Array.isArray(x) ? x.map(String) : [])
+    return { vorschlag: liste(j.vorschlag), fehlend: liste(j.fehlend), luecken: liste(j.luecken) }
+  } catch {
+    return null
+  }
+}
+
 export function nodeLaufAuswerten(text: string): NodeLauf | null {
   try {
     const j = JSON.parse(text) as Record<string, unknown>
@@ -183,6 +195,15 @@ export function hinweise(
   if (s.anwendung.length > 0 && !s.changelogGeaendert) {
     aus.push('Sichtbare Änderung? changelog.json fehlt')
   }
+  if (s.empfehlung) {
+    // Die Testzentrale weiß, welche Tests zu den Änderungen passen und ob sie frisch grün sind.
+    const f = s.empfehlung.fehlend.length
+    if (f > 0) aus.push(`${f} passende${f === 1 ? 'r Test' : ' Tests'} ohne frischen grünen Lauf`)
+    if (s.empfehlung.luecken.length > 0) {
+      aus.push(`Ohne Oberflächentest: ${s.empfehlung.luecken.slice(0, 2).join(', ')}${s.empfehlung.luecken.length > 2 ? ' …' : ''}`)
+    }
+    return aus
+  }
   const nodeZeit = s.nodeLauf ? Date.parse(s.nodeLauf.zeit) || 0 : 0
   const laufZeit = l && l.ende > 0 && l.code === 0 ? l.ende : 0
   const getestet = Math.max(nodeZeit, laufZeit)
@@ -226,7 +247,7 @@ async function aktualisieren($: Engine): Promise<void> {
   if (!aktiv || ermittelt) return
   ermittelt = true
   try {
-    const [git, tz, nl] = await Promise.all([
+    const [git, tz, nl, vs] = await Promise.all([
       $.process
         .run(['git', 'status', '--porcelain=v1', '-b'], { timeoutMs: 20000 })
         .catch(() => null),
@@ -234,6 +255,11 @@ async function aktualisieren($: Engine): Promise<void> {
         .run(['node', 'werkzeuge/testzentrale.mjs', 'status', '--json'], { timeoutMs: 30000 })
         .catch(() => null),
       $.fs.read('werkzeuge/berichte/letzter-lauf.json').catch(() => null),
+      $.process
+        .run(['node', 'werkzeuge/testzentrale.mjs', 'vorschlag', '--json', '--alle'], {
+          timeoutMs: 30000,
+        })
+        .catch(() => null),
       belegungHolen($),
     ])
     const neu: Stand = {
@@ -241,11 +267,15 @@ async function aktualisieren($: Engine): Promise<void> {
       ...gitAuswerten(git?.stdout ?? ''),
       tests: tz ? testzentraleAuswerten(tz.stdout) : null,
       nodeLauf: typeof nl === 'string' ? nodeLaufAuswerten(nl) : null,
+      empfehlung: vs && vs.exitCode === 0 ? empfehlungAuswerten(vs.stdout) : null,
       problem: git === null ? 'git status nicht lesbar' : '',
     }
     await update($, stand, () => neu)
     const rot = neu.tests?.fehlgeschlagen ?? 0
-    $.ui.status(`🧪 ${rot > 0 ? `${rot} rot` : 'ok'} · ${neu.geaendert} geändert`)
+    const fehlt = neu.empfehlung?.fehlend.length ?? 0
+    $.ui.status(
+      `🧪 ${rot > 0 ? `${rot} rot` : fehlt > 0 ? `${fehlt} zu testen` : 'ok'} · ${neu.geaendert} geändert`,
+    )
   } finally {
     ermittelt = false
   }
@@ -308,7 +338,16 @@ async function werkstattStoppen($: Engine): Promise<string> {
 }
 
 async function starteLauf($: Engine, art: string): Promise<string> {
-  const def = LAEUFE[art]
+  let def = LAEUFE[art]
+  if (art === 'empfohlen') {
+    const e = (await read($, stand))?.empfehlung
+    const ids = e ? (e.fehlend.length ? e.fehlend : e.vorschlag) : []
+    if (ids.length === 0) return 'Keine passenden Tests offen.'
+    def = {
+      titel: `Empfohlen: ${ids.length === 1 ? ids[0] : `${ids.length} Tests`}`,
+      argv: ['node', 'werkzeuge/testzentrale.mjs', 'lauf', ...ids],
+    }
+  }
   if (!def || !aktiv) return 'Kein Leifplanner-Ordner oder unbekannter Lauf.'
   const jetzt = await read($, lauf)
   if (jetzt && jetzt.ende === 0) return `${jetzt.art} läuft schon.`
@@ -359,7 +398,7 @@ export const register: Register = (on, options) => {
       for (const [name, description] of [
         ['cockpit', 'Leifplanner-Cockpit öffnen (Git, Tests, Belegung)'],
         ['belegung', 'Zeigt im Cockpit, welche KI-Instanz woran arbeitet'],
-        ['tests', 'Testlauf im Hintergrund starten (auto|schnell|node|css|werkstatt)'],
+        ['tests', 'Testlauf im Hintergrund starten (empfohlen|auto|schnell|node|css|werkstatt)'],
         ['prueflauf', 'Zeigt live, welche Release-Prüfung gerade läuft, mit Ausgabe'],
         ['werkstatt', 'Plugin-Werkstatt lokal starten oder beenden (start|stopp|tests)'],
       ] as const) {
@@ -380,7 +419,11 @@ export const register: Register = (on, options) => {
           if (!warAktiv && jetzt?.aktiv) await $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })
           if (warAktiv && jetzt && !jetzt.aktiv) {
             const f = fortschritt(jetzt.schritte)
-            $.ui.toast(`Prüflauf beendet: ${f.fertig}/${f.gesamt}${f.rot ? `, ${f.rot} rot` : ', alles grün'}`)
+            $.ui.toast(
+              jetzt.verwaist
+                ? `Prüflauf abgebrochen bei ${jetzt.abgebrochen || '?'}: Runner läuft nicht mehr`
+                : `Prüflauf beendet: ${f.fertig}/${f.gesamt}${f.rot ? `, ${f.rot} rot` : ', alles grün'}`,
+            )
             $.ui.status(undefined)
           }
         })
@@ -408,7 +451,7 @@ export const register: Register = (on, options) => {
   }).catch((_$, _e, next) => fehlerText(next.error))
 
   on('command.run', { command: 'tests' }, async ($, e) => {
-    const art = String(e.args ?? '').trim() || 'auto'
+    const art = String(e.args ?? '').trim() || 'empfohlen'
     return { text: await starteLauf($, art) }
   }).catch((_$, _e, next) => fehlerText(next.error))
 
@@ -506,7 +549,7 @@ export const register: Register = (on, options) => {
           onPress={() => $.ui.open({ id: PANE, title: TITEL })}
         />
         {!laeuft && (
-          <Button key="tests" label="Tests starten" onPress={() => starteLauf($, 'auto')} />
+          <Button key="tests" label="Passende Tests" onPress={() => starteLauf($, 'empfohlen')} />
         )}
         <Button
           key="aus"
@@ -534,6 +577,8 @@ export const register: Register = (on, options) => {
     const doppelt = doppelte(b.instanzen)
     const aktive = b.instanzen.filter(i => i.zustand !== 'ruht')
     const ruhende = b.instanzen.filter(i => i.zustand === 'ruht')
+    const emp = s?.empfehlung ?? null
+    const rot = s?.tests?.fehlgeschlagen ?? 0
 
     const instanzZeilen = (i: Instanz) => (
       <Box flexDirection="column" marginBottom={1}>
@@ -563,81 +608,105 @@ export const register: Register = (on, options) => {
 
     return (
       <Box flexDirection="column" gap={1}>
-        {liste.length > 0 ? (
-          <Box flexDirection="column">
-            <Text bold>Hinweise</Text>
-            {liste.map(hinweis => (
-              <Text color="warning">• {hinweis}</Text>
-            ))}
+        <Box
+          flexDirection="column"
+          borderStyle="round"
+          borderColor={rot > 0 ? 'error' : liste.length > 0 || laeuft ? 'warning' : 'success'}
+          paddingX={1}
+        >
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text bold>
+              {rot > 0 ? '✗ Rot' : liste.length > 0 ? '⚠ Offen' : s === null ? '… Lese Stand' : '✓ Alles im grünen Bereich'}
+            </Text>
+            <Text dimColor>{s ? uhr(s.zeit) : ''}</Text>
           </Box>
-        ) : (
-          s !== null && <Text color="success">✓ Keine offenen Hinweise</Text>
-        )}
-
-        <Box flexDirection="row" gap={1} flexWrap="wrap">
-          <Button key="neu" label="Aktualisieren" onPress={() => aktualisieren($)} />
-          <Button key="auto" label="Tests auto" onPress={() => starteLauf($, 'auto')} />
-          <Button key="schnell" label="Schnell" onPress={() => starteLauf($, 'schnell')} />
-          <Button key="node" label="Node geändert" onPress={() => starteLauf($, 'node')} />
-          <Button key="css" label="CSS-Lint" onPress={() => starteLauf($, 'css')} />
+          {s !== null && (
+            <Text dimColor wrap="truncate-end">
+              ⎇ {s.branch}
+              {s.vorausHinter ? ` · ${s.vorausHinter}` : ''} · {s.geaendert} geändert
+              {s.anwendung.length ? `, ${s.anwendung.length} in anwendung/` : ''}
+            </Text>
+          )}
+          {s?.problem ? <Text color="error">{s.problem}</Text> : null}
+          {liste.map(hinweis => (
+            <Text color="warning" wrap="wrap">
+              • {hinweis}
+            </Text>
+          ))}
         </Box>
 
-        {l && (
-          <Box flexDirection="column">
-            <Text bold>Lauf</Text>
-            <Text color={laeuft ? 'warning' : l.code === 0 ? 'success' : 'error'}>
-              {l.art} ·{' '}
-              {laeuft
-                ? `läuft ${dauer(jetzt - l.start)}`
-                : `${l.code === 0 ? 'bestanden' : `fehlgeschlagen (${l.code ?? '?'})`} um ${uhr(l.ende)}`}
-            </Text>
-            <Text dimColor wrap="truncate-end">
-              {l.zeile}
-            </Text>
-          </Box>
-        )}
-
-        {s === null ? (
-          <Text dimColor>Lese Stand …</Text>
-        ) : (
-          <Box flexDirection="column">
-            <Text bold>Git und Tests</Text>
-            <Text>
-              {s.branch}
-              {s.vorausHinter ? ` · ${s.vorausHinter}` : ''}
-            </Text>
-            <Text dimColor>
-              {s.geaendert} geänderte Dateien, {s.anwendung.length} in anwendung/
-            </Text>
-            {s.problem !== '' && <Text color="error">{s.problem}</Text>}
-            {s.tests ? (
-              <Text>
-                <Text color="success">✓ {s.tests.bestanden}</Text>
-                {'  '}
-                <Text color={s.tests.fehlgeschlagen > 0 ? 'error' : 'subtle'}>
-                  ✗ {s.tests.fehlgeschlagen}
-                </Text>
-                <Text dimColor>
-                  {'  '}veraltet {s.tests.veraltet} · offen {s.tests.offen}
-                </Text>
+        <Box flexDirection="column">
+          <Text bold>Tests</Text>
+          {emp && emp.vorschlag.length > 0 ? (
+            <Box flexDirection="column">
+              <Text wrap="wrap">
+                Passend zu den Änderungen:{' '}
+                {emp.vorschlag.slice(0, 6).map((id, n) => (
+                  <Text color={emp.fehlend.includes(id) ? 'warning' : 'success'}>
+                    {n ? ', ' : ''}
+                    {emp.fehlend.includes(id) ? '○ ' : '✓ '}
+                    {id}
+                  </Text>
+                ))}
+                {emp.vorschlag.length > 6 ? <Text dimColor> +{emp.vorschlag.length - 6}</Text> : ''}
               </Text>
-            ) : (
-              <Text dimColor>Testzentrale nicht lesbar.</Text>
-            )}
-            {s.tests && s.tests.fehler.length > 0 && (
-              <Text color="error" wrap="wrap">
-                rot: {s.tests.fehler.join(', ')}
-              </Text>
-            )}
-            {s.nodeLauf && (
               <Text dimColor>
-                Node-Lauf {uhr(Date.parse(s.nodeLauf.zeit))}:{' '}
-                {s.nodeLauf.erfolgreich ? 'ok' : 'fehlgeschlagen'}, {s.nodeLauf.bestanden}{' '}
-                bestanden, {s.nodeLauf.fehlgeschlagen} rot
+                {emp.fehlend.length
+                  ? `${emp.fehlend.length} davon ohne frischen grünen Lauf (○).`
+                  : 'Alle frisch grün.'}
               </Text>
+            </Box>
+          ) : (
+            <Text dimColor>{emp ? 'Keine passenden Tests für die Änderungen.' : 'Empfehlung nicht lesbar.'}</Text>
+          )}
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            {emp && emp.fehlend.length > 0 && !laeuft && (
+              <Button
+                key="empfohlen"
+                label={`▶ ${emp.fehlend.length === 1 ? emp.fehlend[0] : `${emp.fehlend.length} passende`} starten`}
+                onPress={() => starteLauf($, 'empfohlen')}
+              />
             )}
+            <Button key="auto" label="Tests auto" onPress={() => starteLauf($, 'auto')} />
+            <Button key="schnell" label="Schnell" onPress={() => starteLauf($, 'schnell')} />
+            <Button key="node" label="Node geändert" onPress={() => starteLauf($, 'node')} />
+            <Button key="css" label="CSS-Lint" onPress={() => starteLauf($, 'css')} />
+            <Button key="neu" label="↻" onPress={() => aktualisieren($)} />
           </Box>
-        )}
+          {l && (
+            <Box flexDirection="column" marginTop={1}>
+              <Text color={laeuft ? 'warning' : l.code === 0 ? 'success' : 'error'}>
+                {laeuft ? '⏳' : l.code === 0 ? '✓' : '✗'} {l.art} ·{' '}
+                {laeuft
+                  ? `läuft ${dauer(jetzt - l.start)}`
+                  : `${l.code === 0 ? 'bestanden' : `fehlgeschlagen (${l.code ?? '?'})`} um ${uhr(l.ende)}`}
+              </Text>
+              <Text dimColor wrap="truncate-end">
+                {l.zeile}
+              </Text>
+            </Box>
+          )}
+          {s?.tests ? (
+            <Text dimColor>
+              Katalog: <Text color="success">✓ {s.tests.bestanden}</Text>
+              {' · '}
+              <Text color={s.tests.fehlgeschlagen > 0 ? 'error' : undefined}>✗ {s.tests.fehlgeschlagen}</Text>
+              {` · ${s.tests.veraltet} veraltet · ${s.tests.offen} nie gelaufen`}
+            </Text>
+          ) : null}
+          {s?.tests && s.tests.fehler.length > 0 && (
+            <Text color="error" wrap="wrap">
+              rot: {s.tests.fehler.join(', ')}
+            </Text>
+          )}
+          {s?.nodeLauf && (
+            <Text dimColor>
+              Node-Lauf {uhr(Date.parse(s.nodeLauf.zeit))}:{' '}
+              {s.nodeLauf.erfolgreich ? 'ok' : 'fehlgeschlagen'}, {s.nodeLauf.bestanden} bestanden
+              {s.nodeLauf.fehlgeschlagen ? `, ${s.nodeLauf.fehlgeschlagen} rot` : ''}
+            </Text>
+          )}
+        </Box>
 
         <Box flexDirection="column">
           <Text bold>Belegung</Text>
@@ -703,7 +772,6 @@ export const register: Register = (on, options) => {
           </Box>
         </Box>
 
-        {s !== null && <Text dimColor>Stand {uhr(s.zeit)}</Text>}
       </Box>
     )
   })

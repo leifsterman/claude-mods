@@ -13,6 +13,12 @@ export type NodeLauf = {
   fehlgeschlagen: number
 }
 
+export type Empfehlung = {
+  vorschlag: string[]
+  fehlend: string[]
+  luecken: string[]
+}
+
 export type Stand = {
   zeit: number
   branch: string
@@ -23,6 +29,7 @@ export type Stand = {
   changelogGeaendert: boolean
   tests: TestStand | null
   nodeLauf: NodeLauf | null
+  empfehlung: Empfehlung | null
   problem: string
 }
 
@@ -83,7 +90,15 @@ export type Schritt = {
   id: string
   titel: string
   art: string
-  status: 'bestanden' | 'fehlgeschlagen' | 'teilweise' | 'laeuft' | 'offen' | 'veraltet' | 'manuell'
+  status:
+    | 'bestanden'
+    | 'fehlgeschlagen'
+    | 'teilweise'
+    | 'laeuft'
+    | 'offen'
+    | 'veraltet'
+    | 'manuell'
+    | 'abgebrochen'
   start?: number
   ende?: number
   dauerMs?: number
@@ -102,6 +117,13 @@ export type Prueflauf = {
   log: string[]
   rot: Record<string, string[]>
   geholt: number
+  /** runner.lock da, aber der Prozess lebt nicht mehr (Absturz, Neustart). */
+  verwaist: boolean
+  /** Prüfung, die beim Absturz lief. */
+  abgebrochen: string
+  lockStart: number
+  /** Letzte Änderung der Live-Ausgabe (ms), 0 unbekannt. */
+  logZeit: number
 }
 
 declare module 'claude-code' {
