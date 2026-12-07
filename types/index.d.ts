@@ -52,6 +52,8 @@ export type Stand = {
   nodeLauf: NodeLauf | null
   empfehlung: Empfehlung | null
   einordnung: Einordnung[]
+  /** Letzte Ergebnisse der zuletzt gelaufenen Prüfungen (für die Grafik). */
+  verlauf: { werkzeug: string; laeufe: boolean[] }[]
   problem: string
 }
 
@@ -76,6 +78,8 @@ export type Instanz = {
   chatId?: string
   zuletzt?: string
   dateien?: string[]
+  /** Beanspruchte Pfade (belegung anmelden --bereich). */
+  bereich?: string[]
   zustand: string
 }
 
@@ -170,6 +174,8 @@ declare module 'claude-code' {
       werkstatt: Shaped<Werkstatt | null>
       letzteAenderung: number
       nachrichtAn: string
+      autoTests: boolean
+      autoStart: number
       nachrichtHinweis: string
       prueflauf: Shaped<Prueflauf | null>
     }

@@ -73,6 +73,7 @@ test('Hinweise nennen Überschneidung, SW-Cache, Changelog, rote und fehlende Te
     nodeLauf: { zeit: '2026-11-25T10:00:00.000Z', erfolgreich: true, bestanden: 5, fehlgeschlagen: 0 },
     empfehlung: null,
     einordnung: [],
+    verlauf: [],
     problem: '',
   }
   const liste = hinweise(stand, Date.parse('2026-11-25T11:00:00.000Z'), null, belegungAuswerten(BELEGUNG))
@@ -146,11 +147,22 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
     })
     // Ampel: je Bereich eine Zeile mit Aktion.
     expect(await ui.find({ type: 'Text', text: /✗ Braucht Aufmerksamkeit/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /Git .*profilbild-rick-rig · 3 geändert · voraus 6, hinter 53/ })).toBeTruthy()
+    if (surface === 'terminal') {
+      expect(await ui.find({ type: 'Text', text: /Git .*profilbild-rick-rig · 3 geändert · voraus 6, hinter 53/ })).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: /Tests .*8 rot · 1 zu testen/ })).toBeTruthy()
+      expect(await ui.find({ type: 'Text', text: /Chats .*2 aktiv/ })).toBeTruthy()
+    } else {
+      // Grafik: Kacheln, Testverlauf und Chat-Karte als SVG mit Alternativtext.
+      const svgs = await ui.findAll({ type: 'Svg' })
+      const alts = svgs.map(x => String((x.props as { alt?: string }).alt))
+      expect(alts.some(t => /Git: 3, 53 hinter origin/.test(t) && /Tests: 8 rot/.test(t) && /Chats: 2/.test(t))).toBe(true)
+      expect(alts.some(t => /^Chat-Karte: .*1 Verbindungen/.test(t))).toBe(true)
+      const quelle = String((svgs[0]?.props as { source?: string }).source)
+      expect(quelle.startsWith('<svg')).toBe(true)
+    }
     expect(await ui.find({ type: 'Button', key: 'a-fetch' })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /Tests .*8 rot · 1 zu testen/ })).toBeTruthy()
     expect(await ui.find({ type: 'Button', key: 'a-rote' })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /Chats .*2 aktiv/ })).toBeTruthy()
+    expect((await ui.find({ type: 'Button', key: 'auto-tests' }))?.props.label).toBe('Auto-Tests: an')
     // Rote Tests eingeordnet, mit Fehlerzeile.
     expect(await ui.find({ type: 'Text', text: /✗ e2e:kern/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /wiederkehrend · 3×/ })).toBeTruthy()

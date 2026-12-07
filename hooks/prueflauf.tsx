@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
 import type { Belegung, Instanz, Pflicht, Prueflauf, Schritt } from '../types'
+import { pruefRingSvg } from './grafik'
 
 // Prüflauf: zeigt live, welche Pflichtprüfung der Prüfzentrale-Runner
 // (werkzeuge/pruefzentrale-runner.mjs) gerade ausführt, samt Ausgabe.
@@ -422,7 +423,9 @@ export const registerPrueflauf: Register = on => {
   }).catch((_$, _e, next) => ({ text: `leifplanner-cockpit: ${next.error.message ?? next.error.kind}` }))
 
   on('ui.render', { component: 'Pane', requestId: PRUEF_PANE }, async ($, e) => {
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const elemente = $.ui.resolve(e)
+    const { Box, Button, Text } = elemente
+    const Svg = e.surface !== 'terminal' && 'Svg' in elemente ? elemente.Svg : null
     const p = await read($, prueflauf)
     const jetzt = await $.clock.now()
     if (!p) {
@@ -515,6 +518,24 @@ export const registerPrueflauf: Register = on => {
             </Box>
           )}
         </Box>
+
+        {Svg && p.schritte.length > 0 && (
+          <Svg
+            source={pruefRingSvg(
+              p.schritte,
+              `${f.fertig}/${f.gesamt}`,
+              laufendSchritt
+                ? `${laufendSchritt.id}${schaetzung.bekannt ? ` · noch ~${dauerText(schaetzung.rest)}` : ''}`
+                : p.verwaist
+                  ? 'abgebrochen'
+                  : f.rot
+                    ? `${f.rot} rot`
+                    : 'alles grün',
+              schaetzung.anteil,
+            )}
+            alt={`Prüflauf: ${f.fertig} von ${f.gesamt} Pflichtprüfungen fertig${f.rot ? `, ${f.rot} rot` : ''}${laufendSchritt ? `, läuft: ${laufendSchritt.titel}` : ''}`}
+          />
+        )}
 
         <Box flexDirection="column">
           <Text bold>Pflichtprüfungen (android)</Text>

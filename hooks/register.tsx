@@ -10,12 +10,16 @@ import {
   EINORDNUNG_TEXT,
   fehlerEinordnen,
   fehlerSammeln,
+  fremdeBearbeitung,
+  kantenAus,
   konflikte,
   nutzungLesen,
   PUNKT,
   testAmpel,
+  verlaufAus,
   vorZeit,
 } from './auswertung'
+import { chatKarteSvg, kachelnSvg, verlaufSvg, type Kachel } from './grafik'
 import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult, RenderChildren } from 'claude-code'
 import { beurteilen } from './waechter'
 import {
@@ -67,6 +71,10 @@ const werkstatt = atom({ plugin: 'leifplanner-cockpit', key: 'werkstatt' } as co
 })
 // Chat, an den gerade eine Nachricht geschrieben wird ('' keiner).
 const nachrichtAn = atom({ plugin: 'leifplanner-cockpit', key: 'nachrichtAn' } as const, '')
+// Automatik: passende Tests nach Änderungen selbst starten.
+const autoTests = atom({ plugin: 'leifplanner-cockpit', key: 'autoTests' } as const, true)
+// Zeitpunkt der Änderung, für die zuletzt automatisch getestet wurde.
+const autoStart = atom({ plugin: 'leifplanner-cockpit', key: 'autoStart' } as const, 0)
 const nachrichtHinweis = atom({ plugin: 'leifplanner-cockpit', key: 'nachrichtHinweis' } as const, '')
 const letzteAenderung = atom(
   { plugin: 'leifplanner-cockpit', key: 'letzteAenderung' } as const,
@@ -302,6 +310,7 @@ async function aktualisieren($: Engine): Promise<void> {
         nutzungLesen(nz),
         jetzt,
       ),
+      verlauf: verlaufAus(nutzungLesen(nz)),
       nodeLauf: typeof nl === 'string' ? nodeLaufAuswerten(nl) : null,
       empfehlung: vs && vs.exitCode === 0 ? empfehlungAuswerten(vs.stdout) : null,
       problem: git === null ? 'git status nicht lesbar' : '',
@@ -422,11 +431,14 @@ async function werkstattStoppen($: Engine): Promise<string> {
   return 'Plugin-Werkstatt beendet.'
 }
 
-async function starteLauf($: Engine, art: string): Promise<string> {
+type LaufOptionen = { ids?: string[]; wiederholung?: boolean }
+
+async function starteLauf($: Engine, art: string, opt: LaufOptionen = {}): Promise<string> {
   let def = LAEUFE[art]
+  let ids: string[] = []
   if (art === 'empfohlen') {
     const e = (await read($, stand))?.empfehlung
-    const ids = e ? (e.fehlend.length ? e.fehlend : e.vorschlag) : []
+    ids = e ? (e.fehlend.length ? e.fehlend : e.vorschlag) : []
     if (ids.length === 0) return 'Keine passenden Tests offen.'
     def = {
       titel: `Empfohlen: ${ids.length === 1 ? ids[0] : `${ids.length} Tests`}`,
@@ -434,10 +446,27 @@ async function starteLauf($: Engine, art: string): Promise<string> {
     }
   }
   if (art === 'rote') {
-    const ids = (await read($, stand))?.tests?.fehler ?? []
+    ids = (await read($, stand))?.tests?.fehler ?? []
     if (ids.length === 0) return 'Keine roten Tests.'
     def = {
       titel: `Rote nochmal: ${ids.length === 1 ? ids[0] : `${ids.length} Tests`}`,
+      argv: ['node', 'werkzeuge/testzentrale.mjs', 'lauf', ...ids],
+    }
+  }
+  if (art === 'auto-passend') {
+    // Automatisch nach Änderungen: schnell (UI nur 390 px), damit es nicht bremst.
+    ids = (await read($, stand))?.empfehlung?.fehlend ?? []
+    if (ids.length === 0) return 'Keine passenden Tests offen.'
+    def = {
+      titel: `Auto: ${ids.length === 1 ? ids[0] : `${ids.length} passende`}`,
+      argv: ['node', 'werkzeuge/testzentrale.mjs', 'lauf', '--schnell', ...ids],
+    }
+  }
+  if (art === 'wackelige') {
+    ids = opt.ids ?? []
+    if (ids.length === 0) return 'Keine wackeligen Tests.'
+    def = {
+      titel: `Wackelige nochmal: ${ids.join(', ')}`,
       argv: ['node', 'werkzeuge/testzentrale.mjs', 'lauf', ...ids],
     }
   }
@@ -479,9 +508,45 @@ async function starteLauf($: Engine, art: string): Promise<string> {
       `${def.titel}: ${code === 0 ? 'bestanden' : `fehlgeschlagen (Code ${code ?? '?'})`}`,
     )
     await aktualisieren($)
+    // Wackelige Tests (mal grün, mal rot) einmal selbst wiederholen, bevor sie als rot gelten.
+    if (code !== 0 && ids.length > 0 && !opt.wiederholung) {
+      const wackelig = ((await read($, stand))?.einordnung ?? [])
+        .filter(f => f.art === 'wackelig' && ids.includes(f.id))
+        .map(f => f.id)
+      if (wackelig.length > 0) {
+        $.ui.toast(`Wackelig, ich wiederhole einmal: ${wackelig.join(', ')}`)
+        await starteLauf($, 'wackelige', { ids: wackelig, wiederholung: true })
+      }
+    }
   })()
   return `${def.titel} gestartet. Fortschritt im Cockpit.`
 }
+
+// Nach einer Antwort: wurde seit dem letzten automatischen Lauf etwas geändert
+// und gibt es passende Tests ohne frischen grünen Lauf, starte sie selbst.
+// Liefert true, wenn der Stand dabei schon aufgefrischt wurde.
+async function autoTestsPruefen($: Engine): Promise<boolean> {
+  if (!aktiv || !(await read($, autoTests))) return false
+  const geaendert = await read($, letzteAenderung)
+  if (!geaendert || geaendert <= (await read($, autoStart))) return false
+  const l = await read($, lauf)
+  if (l && l.ende === 0) return false
+  const pl = await read($, prueflauf)
+  if (pl?.aktiv) {
+    $.ui.status('🧪 Auto-Tests warten, bis der Prüflauf fertig ist')
+    return false
+  }
+  await update($, autoStart, () => geaendert)
+  await aktualisieren($)
+  const fehlend = (await read($, stand))?.empfehlung?.fehlend ?? []
+  if (fehlend.length === 0) return true
+  $.ui.toast(`Auto-Tests: ${fehlend.slice(0, 3).join(', ')}${fehlend.length > 3 ? ' …' : ''}`)
+  await starteLauf($, 'auto-passend')
+  return true
+}
+
+// Bereits bestätigte fremde Dateien: nur einmal je Datei und Sitzung fragen.
+const bestaetigt = new Set<string>()
 
 // ---------- Hooks ----------
 
@@ -588,6 +653,28 @@ export const register: Register = (on, options) => {
     }).catch(($, e, next) => next(e))
   }
 
+  // Edit-Schutz: Datei gehört gerade einem anderen Chat im selben Ordner? Erst fragen.
+  for (const tool of ['Edit', 'Write', 'NotebookEdit'] as const) {
+    on('tool.check', { tool }, async ($, e, next) => {
+      const bisher = await next(e)
+      if (!aktiv || bisher.decision === 'deny') return bisher
+      const eingabe = e.input as { file_path?: unknown; notebook_path?: unknown }
+      const roh = typeof eingabe.file_path === 'string' ? eingabe.file_path : typeof eingabe.notebook_path === 'string' ? eingabe.notebook_path : ''
+      if (!roh) return bisher
+      const abs = /^([a-zA-Z]:|[\\/])/.test(roh) ? roh : `${ordner}/${roh}`
+      const b = await read($, belegung)
+      const fremd = fremdeBearbeitung(abs, b.instanzen, await eigeneIdLesen($), await $.clock.now())
+      if (!fremd || bestaetigt.has(`${fremd.chatId}|${fremd.datei}`)) return bisher
+      bestaetigt.add(`${fremd.chatId}|${fremd.datei}`)
+      const grund =
+        fremd.art === 'datei'
+          ? `${fremd.datei} bearbeitet gerade auch „${fremd.chat}“ im selben Ordner. Trotzdem ändern?`
+          : `${fremd.datei} liegt im Bereich, den „${fremd.chat}“ für sich angemeldet hat. Trotzdem ändern?`
+      $.ui.toast(`Achtung: ${fremd.datei} gehört gerade „${fremd.chat}“`)
+      return { decision: 'ask', reason: `leifplanner-cockpit: ${grund}` }
+    }).catch(($, e, next) => next(e))
+  }
+
   on('tool.call', async ($, e, next) => {
     const ran = await next(e)
     const istAenderung = e.tool === 'Edit' || e.tool === 'Write' || e.tool === 'NotebookEdit'
@@ -600,7 +687,10 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
-    void aktualisieren($)
+    // Nach einer Antwort ggf. selbst testen; sonst nur den Stand auffrischen.
+    void (async () => {
+      if (!(e.reason === 'answer' && (await autoTestsPruefen($)))) await aktualisieren($)
+    })()
     return done
   })
 
@@ -686,7 +776,10 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Input, Text } = $.ui.resolve(e)
+    const elemente = $.ui.resolve(e)
+    const { Box, Button, Input, Text } = elemente
+    // Grafik überall außer im Terminal (dort gibt es kein Svg); da bleibt die Textansicht.
+    const Svg = e.surface !== 'terminal' && 'Svg' in elemente ? elemente.Svg : null
     if (!aktiv) {
       return <Text dimColor>Kein Leifplanner-Ordner (werkzeuge/testzentrale.mjs fehlt).</Text>
     }
@@ -742,6 +835,41 @@ export const register: Register = (on, options) => {
       } else if (f.rot) pruef = { farbe: 'error', text: `zuletzt ${f.fertig}/${f.gesamt}, ${f.rot} rot` }
       else if (f.fertig) pruef = { farbe: 'success', text: `zuletzt ${f.fertig}/${f.gesamt} grün` }
     }
+    const automatik = await read($, autoTests)
+    const f0 = pl ? fortschritt(pl.schritte) : null
+    const kacheln: Kachel[] = [
+      { name: 'Git', farbe: git.farbe, wert: s ? `${s.geaendert}` : '…', text: hinter > 0 ? `${hinter} hinter origin` : s ? `geändert · ${s.branch}` : 'lese …' },
+      {
+        name: 'Tests',
+        farbe: tests.farbe,
+        wert: rot > 0 ? `${rot} rot` : (emp?.fehlend.length ?? 0) > 0 ? `${emp?.fehlend.length} offen` : '✓',
+        text: laeuft ? `läuft: ${l?.art ?? ''}` : tests.text,
+      },
+      { name: 'Chats', farbe: chats.farbe, wert: `${aktive.length}`, text: gleich ? `${gleich} Konflikt im Ordner` : anders ? `${anders} gemeinsam, anderer WT` : 'aktiv, ohne Konflikt' },
+      { name: 'Prüflauf', farbe: pruef.farbe, wert: f0 && f0.gesamt ? `${f0.fertig}/${f0.gesamt}` : '–', text: pruef.text },
+    ]
+    const aktionen = [
+      ...(hinter > 0 && !laeuft ? [<Button key="a-fetch" label="Fetch" onPress={() => starteLauf($, 'fetch')} />] : []),
+      ...(rot > 0 && !laeuft ? [<Button key="a-rote" label="↻ Rote" onPress={() => starteLauf($, 'rote')} />] : []),
+      ...(emp && emp.fehlend.length > 0 && !laeuft
+        ? [<Button key="a-passend" label="▶ Passende" onPress={() => starteLauf($, 'empfohlen')} />]
+        : []),
+      ...(pl ? [<Button key="a-pl" label="Prüflauf" onPress={() => $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })} />] : []),
+      <Button key="auto-tests" label={automatik ? 'Auto-Tests: an' : 'Auto-Tests: aus'} onPress={() => update($, autoTests, v => !v)} />,
+    ]
+    const verlauf = s?.verlauf ?? []
+    const kanten = kantenAus(b.instanzen)
+    const pruefendeId = pl?.aktiv ? pl.instanz : ''
+    const karte = chatKarteSvg(
+      aktive.slice(0, 9).map(i => ({
+        id: i.id,
+        name: instanzName(i).replace(/^leifplanner\s+/i, ''),
+        ich: i.id === ich,
+        prueft: !!pruefendeId && pruefendeId === i.id,
+        aktivVor: vorZeit(i.zuletzt, jetzt),
+      })),
+      kanten,
+    )
     const gesamt: Ampel = [git, tests, chats, pruef].some(x => x.farbe === 'error')
       ? 'error'
       : [git, tests, chats, pruef].some(x => x.farbe === 'warning')
@@ -828,21 +956,36 @@ export const register: Register = (on, options) => {
             </Text>
             <Text dimColor>{s ? uhr(s.zeit) : ''}</Text>
           </Box>
-          {ampelZeile('Git', git, hinter > 0 && !laeuft ? [<Button key="a-fetch" label="Fetch" onPress={() => starteLauf($, 'fetch')} />] : [])}
-          {ampelZeile(
-            'Tests',
-            tests,
-            laeuft
-              ? []
-              : [
-                  ...(rot > 0 ? [<Button key="a-rote" label="↻ Rote" onPress={() => starteLauf($, 'rote')} />] : []),
-                  ...(emp && emp.fehlend.length > 0
-                    ? [<Button key="a-passend" label="▶ Passende" onPress={() => starteLauf($, 'empfohlen')} />]
-                    : []),
-                ],
+          {Svg ? (
+            <Box flexDirection="column" gap={1}>
+              <Svg
+                source={kachelnSvg(kacheln)}
+                alt={kacheln.map(k => `${k.name}: ${k.wert}, ${k.text}`).join('. ')}
+              />
+              <Box flexDirection="row" gap={1} flexWrap="wrap">
+                {aktionen}
+              </Box>
+            </Box>
+          ) : (
+            <Box flexDirection="column">
+              {ampelZeile('Git', git, hinter > 0 && !laeuft ? [<Button key="a-fetch" label="Fetch" onPress={() => starteLauf($, 'fetch')} />] : [])}
+              {ampelZeile(
+                'Tests',
+                tests,
+                laeuft
+                  ? []
+                  : [
+                      ...(rot > 0 ? [<Button key="a-rote" label="↻ Rote" onPress={() => starteLauf($, 'rote')} />] : []),
+                      ...(emp && emp.fehlend.length > 0
+                        ? [<Button key="a-passend" label="▶ Passende" onPress={() => starteLauf($, 'empfohlen')} />]
+                        : []),
+                    ],
+              )}
+              {ampelZeile('Chats', chats)}
+              {ampelZeile('Prüflauf', pruef, pl ? [<Button key="a-pl" label="Öffnen" onPress={() => $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })} />] : [])}
+              <Button key="auto-tests" label={automatik ? 'Auto-Tests: an' : 'Auto-Tests: aus'} onPress={() => update($, autoTests, v => !v)} />
+            </Box>
           )}
-          {ampelZeile('Chats', chats)}
-          {ampelZeile('Prüflauf', pruef, pl ? [<Button key="a-pl" label="Öffnen" onPress={() => $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })} />] : [])}
           {uebrige.map(hw => (
             <Text color="warning" wrap="wrap">
               • {hw}
@@ -852,6 +995,17 @@ export const register: Register = (on, options) => {
 
         <Box flexDirection="column">
           <Text bold>Tests</Text>
+          <Text dimColor wrap="wrap">
+            {automatik
+              ? 'Automatik an: nach deinen Änderungen starte ich passende Tests selbst (schnell, UI nur 390 px) und wiederhole wackelige einmal.'
+              : 'Automatik aus: Tests nur per Knopf.'}
+          </Text>
+          {Svg && verlauf.length > 0 && (
+            <Svg
+              source={verlaufSvg(verlauf, s?.tests?.fehler ?? [])}
+              alt={verlauf.map(v => `${v.werkzeug}: ${v.laeufe.map(g => (g ? 'grün' : 'rot')).join(', ')}`).join('; ')}
+            />
+          )}
           {einordnung.length > 0 && (
             <Box flexDirection="column" marginBottom={1}>
               {einordnung.map(f => (
@@ -967,6 +1121,12 @@ export const register: Register = (on, options) => {
           {b.fehler && <Text color="error">{b.fehler}</Text>}
           {aktive.length === 0 && !b.fehler && <Text dimColor>Keine aktive Instanz eingetragen.</Text>}
           {gesendet && <Text color={gesendet.startsWith('✓') ? 'success' : 'warning'}>{gesendet}</Text>}
+          {Svg && aktive.length > 1 && (
+            <Svg
+              source={karte}
+              alt={`Chat-Karte: ${aktive.map(i => instanzName(i)).join(', ')}; ${kanten.length} Verbindungen über gemeinsam geänderte Dateien`}
+            />
+          )}
           {aktive.map(chatZeilen)}
           {ruhende.length > 0 && (
             <Box flexDirection="column">

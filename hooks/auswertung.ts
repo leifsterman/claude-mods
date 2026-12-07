@@ -173,3 +173,78 @@ export function fehlerSammeln(alt: string[], text: string, max = 4): string[] {
     .map(z => z.trim().slice(0, 140))
   return [...alt, ...neu].slice(-max)
 }
+
+// ---------- Edit-Schutz ----------
+
+export type FremdeBearbeitung = { chatId: string; chat: string; datei: string; art: 'datei' | 'bereich'; zuletzt: string }
+
+// Ändert dieser Chat gerade eine Datei, die ein anderer aktiver Chat im selben
+// Ordner bearbeitet (Belegung: dateien) oder für sich beansprucht (bereich)?
+// Chats, die seit `frischMs` nichts getan haben, zählen nicht mehr.
+export function fremdeBearbeitung(
+  absPfad: string,
+  instanzen: Instanz[],
+  eigeneId: string,
+  jetzt: number,
+  frischMs = 6 * 3600_000,
+): FremdeBearbeitung | null {
+  const ziel = pfadNorm(absPfad)
+  for (const i of instanzen) {
+    if (i.id === eigeneId || i.zustand === 'ruht' || !i.ordner) continue
+    const t = Date.parse(i.zuletzt ?? '')
+    if (Number.isFinite(t) && jetzt - t > frischMs) continue
+    const wurzel = pfadNorm(i.ordner) + '/'
+    if (!ziel.startsWith(wurzel)) continue
+    const rel = ziel.slice(wurzel.length)
+    const name = i.titel || i.thema || i.id.slice(0, 8)
+    if ((i.dateien ?? []).some(d => pfadNorm(d) === rel)) {
+      return { chatId: i.id, chat: name, datei: rel, art: 'datei', zuletzt: i.zuletzt ?? '' }
+    }
+    const b = (i.bereich ?? []).find(x => {
+      const n = pfadNorm(x)
+      return rel === n || rel.startsWith(`${n}/`)
+    })
+    if (b) return { chatId: i.id, chat: name, datei: rel, art: 'bereich', zuletzt: i.zuletzt ?? '' }
+  }
+  return null
+}
+
+// ---------- Testverlauf ----------
+
+export type VerlaufZeile = { werkzeug: string; laeufe: boolean[] }
+
+// Die zuletzt gelaufenen Prüfungen mit ihren letzten Ergebnissen (grün/rot),
+// jüngste Prüfung oben, je Zeile älteste zuerst.
+export function verlaufAus(nutzung: { werkzeug?: string; status?: string }[], zeilen = 8, spalten = 14): VerlaufZeile[] {
+  const je = new Map<string, boolean[]>()
+  const reihenfolge: string[] = []
+  for (const n of nutzung) {
+    if (!n.werkzeug || (n.status !== 'bestanden' && n.status !== 'fehlgeschlagen')) continue
+    const l = je.get(n.werkzeug) ?? []
+    l.push(n.status === 'bestanden')
+    je.set(n.werkzeug, l)
+    const alt = reihenfolge.indexOf(n.werkzeug)
+    if (alt >= 0) reihenfolge.splice(alt, 1)
+    reihenfolge.push(n.werkzeug)
+  }
+  return reihenfolge
+    .slice(-zeilen)
+    .reverse()
+    .map(w => ({ werkzeug: w, laeufe: (je.get(w) ?? []).slice(-spalten) }))
+}
+
+// Kanten der Chat-Karte: je Paar aktiver Chats die Zahl gemeinsam geänderter Dateien.
+export function kantenAus(instanzen: Instanz[]): { von: string; zu: string; anzahl: number; gleicherOrdner: boolean }[] {
+  const aktive = instanzen.filter(i => i.zustand !== 'ruht')
+  const aus: { von: string; zu: string; anzahl: number; gleicherOrdner: boolean }[] = []
+  for (let a = 0; a < aktive.length; a++) {
+    for (let b = a + 1; b < aktive.length; b++) {
+      const x = aktive[a]!
+      const y = aktive[b]!
+      const ys = new Set(y.dateien ?? [])
+      const anzahl = (x.dateien ?? []).filter(d => ys.has(d)).length
+      if (anzahl > 0) aus.push({ von: x.id, zu: y.id, anzahl, gleicherOrdner: pfadGleich(x.ordner, y.ordner) })
+    }
+  }
+  return aus
+}
