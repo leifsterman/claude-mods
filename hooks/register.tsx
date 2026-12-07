@@ -2,12 +2,27 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
 import type { Belegung, Empfehlung, Instanz, Lauf, Nachricht, NodeLauf, Stand, TestStand } from '../types'
-import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
+import {
+  type Ampel,
+  bekannteLesen,
+  chatAmpel,
+  chatsSortiert,
+  EINORDNUNG_TEXT,
+  fehlerEinordnen,
+  fehlerSammeln,
+  konflikte,
+  nutzungLesen,
+  PUNKT,
+  testAmpel,
+  vorZeit,
+} from './auswertung'
+import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult, RenderChildren } from 'claude-code'
 import { beurteilen } from './waechter'
 import {
   balken,
   dauerText,
   fortschritt,
+  datumKurz,
   laeuferLesen,
   laufEinschaetzung,
   PRUEF_PANE,
@@ -24,7 +39,7 @@ const PANE = 'leifplanner-cockpit'
 const TITEL = 'Leifplanner-Cockpit'
 
 const stand = atom({ plugin: 'leifplanner-cockpit', key: 'stand' } as const, null, {
-  shape: 'stand-3',
+  shape: 'stand-4',
 })
 const lauf = atom({ plugin: 'leifplanner-cockpit', key: 'lauf' } as const, null, {
   shape: 'lauf-1',
@@ -50,6 +65,9 @@ const nachrichtenOffen = atom(
 const werkstatt = atom({ plugin: 'leifplanner-cockpit', key: 'werkstatt' } as const, null, {
   shape: 'werkstatt-1',
 })
+// Chat, an den gerade eine Nachricht geschrieben wird ('' keiner).
+const nachrichtAn = atom({ plugin: 'leifplanner-cockpit', key: 'nachrichtAn' } as const, '')
+const nachrichtHinweis = atom({ plugin: 'leifplanner-cockpit', key: 'nachrichtHinweis' } as const, '')
 const letzteAenderung = atom(
   { plugin: 'leifplanner-cockpit', key: 'letzteAenderung' } as const,
   0,
@@ -66,6 +84,7 @@ const LAEUFE: Record<string, { titel: string; argv: string[] }> = {
     argv: ['node', 'werkzeuge/pruefen.mjs', '--geaendert'],
   },
   css: { titel: 'CSS-Lint', argv: ['node', 'werkzeuge/css-design-pruefen.mjs'] },
+  fetch: { titel: 'git-sync fetch', argv: ['node', 'werkzeuge/git-sync.mjs', 'fetch'] },
   werkstatt: {
     titel: 'Werkstatt-Tests',
     argv: [
@@ -106,6 +125,7 @@ export function gitAuswerten(text: string) {
     vorausHinter,
     geaendert: pfade.length,
     anwendung,
+    pfade: pfade.slice(0, 300),
     swGeaendert: pfade.includes('anwendung/sw.js'),
     changelogGeaendert: pfade.includes('anwendung/changelog.json'),
   }
@@ -251,7 +271,7 @@ async function aktualisieren($: Engine): Promise<void> {
   if (!aktiv || ermittelt) return
   ermittelt = true
   try {
-    const [git, tz, nl, vs] = await Promise.all([
+    const [git, tz, nl, vs, bf, nz] = await Promise.all([
       $.process
         .run(['git', 'status', '--porcelain=v1', '-b'], { timeoutMs: 20000 })
         .catch(() => null),
@@ -264,12 +284,24 @@ async function aktualisieren($: Engine): Promise<void> {
           timeoutMs: 30000,
         })
         .catch(() => null),
+      $.process
+        .run(['node', 'werkzeuge/testzentrale.mjs', 'fehler', '--json'], { timeoutMs: 20000 })
+        .catch(() => null),
+      nutzungEnde($),
       belegungHolen($),
     ])
+    const tests = tz ? testzentraleAuswerten(tz.stdout) : null
+    const jetzt = await $.clock.now()
     const neu: Stand = {
-      zeit: await $.clock.now(),
+      zeit: jetzt,
       ...gitAuswerten(git?.stdout ?? ''),
-      tests: tz ? testzentraleAuswerten(tz.stdout) : null,
+      tests,
+      einordnung: fehlerEinordnen(
+        tests?.fehler ?? [],
+        bf && bf.exitCode === 0 ? bekannteLesen(bf.stdout) : [],
+        nutzungLesen(nz),
+        jetzt,
+      ),
       nodeLauf: typeof nl === 'string' ? nodeLaufAuswerten(nl) : null,
       empfehlung: vs && vs.exitCode === 0 ? empfehlungAuswerten(vs.stdout) : null,
       problem: git === null ? 'git status nicht lesbar' : '',
@@ -283,6 +315,55 @@ async function aktualisieren($: Engine): Promise<void> {
   } finally {
     ermittelt = false
   }
+}
+
+// Ende von nutzung.jsonl (Verlauf je Prüfung, für „wackelig“).
+async function nutzungEnde($: Engine): Promise<string> {
+  const pfad = 'werkzeuge/berichte/pruefzentrale/nutzung.jsonl'
+  const st = await $.fs.stat(pfad).catch(() => null)
+  if (!st) return ''
+  const offset = Math.max(0, st.size - 48_000)
+  return $.fs.read(pfad, { offset, length: st.size - offset }).catch(() => '')
+}
+
+// Eigene Sitzungskennung (wie in der Belegung), einmal gemerkt.
+let eigeneId = ''
+let ordner = ''
+async function eigeneIdLesen($: Engine): Promise<string> {
+  if (eigeneId) return eigeneId
+  try {
+    eigeneId = await $.session.id()
+  } catch {
+    eigeneId = ''
+  }
+  return eigeneId
+}
+
+// Nachricht an einen anderen Chat: zustellen und in der Belegung protokollieren.
+async function nachrichtSenden($: Engine, an: Instanz, text: string): Promise<void> {
+  const inhalt = text.trim()
+  if (!inhalt) return
+  const ziel = an.chatId || an.id
+  let zugestellt = false
+  let grund = ''
+  try {
+    const r = await $.session.send({ to: ziel, text: inhalt })
+    zugestellt = r.isDelivered
+    grund = r.isDelivered ? '' : r.reason
+  } catch (fehler) {
+    grund = fehler instanceof Error ? fehler.message : String(fehler)
+  }
+  await $.process
+    .run(['node', 'werkzeuge/belegung.mjs', 'nachricht', '--an', an.titel || ziel, inhalt], { timeoutMs: 15000 })
+    .catch(() => null)
+  await update($, nachrichtAn, () => '')
+  await update($, nachrichtHinweis, () =>
+    zugestellt
+      ? `✓ an ${an.titel || ziel} gesendet`
+      : `Nur protokolliert: ${an.titel || ziel} nicht erreichbar${grund ? ` (${grund.slice(0, 80)})` : ''}`,
+  )
+  $.ui.toast(zugestellt ? `Nachricht an ${an.titel || ziel} gesendet` : 'Chat nicht erreichbar; Nachricht nur protokolliert')
+  await belegungHolen($)
 }
 
 // Belegung: alle 15 s, solange das Cockpit sichtbar ist, sonst jede Minute
@@ -352,20 +433,34 @@ async function starteLauf($: Engine, art: string): Promise<string> {
       argv: ['node', 'werkzeuge/testzentrale.mjs', 'lauf', ...ids],
     }
   }
+  if (art === 'rote') {
+    const ids = (await read($, stand))?.tests?.fehler ?? []
+    if (ids.length === 0) return 'Keine roten Tests.'
+    def = {
+      titel: `Rote nochmal: ${ids.length === 1 ? ids[0] : `${ids.length} Tests`}`,
+      argv: ['node', 'werkzeuge/testzentrale.mjs', 'lauf', ...ids],
+    }
+  }
   if (!def || !aktiv) return 'Kein Leifplanner-Ordner oder unbekannter Lauf.'
   const jetzt = await read($, lauf)
   if (jetzt && jetzt.ende === 0) return `${jetzt.art} läuft schon.`
   const start = await $.clock.now()
-  await update($, lauf, () => ({ art: def.titel, start, zeile: 'startet …', ende: 0, code: null }))
+  await update($, lauf, () => ({ art: def.titel, start, zeile: 'startet …', ende: 0, code: null, fehler: [] }))
   void (async () => {
     let code: number | null = null
     let zuletzt = 0
     try {
       const kind = $.process.spawn({ argv: def.argv })
+      let fehler: string[] = []
       for await (const stueck of kind) {
         const zeilen = stueck.text.split('\n').filter(z => z.trim().length > 0)
         const letzte = zeilen[zeilen.length - 1]
         const t = await $.clock.now()
+        const mehr = fehlerSammeln(fehler, stueck.text)
+        if (mehr.join('|') !== fehler.join('|')) {
+          fehler = mehr
+          await update($, lauf, l => (l ? { ...l, fehler } : l))
+        }
         if (letzte && t - zuletzt > 700) {
           zuletzt = t
           const kurz = letzte.trim().slice(0, 120)
@@ -396,13 +491,14 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     aktiv = await $.fs.exists('werkzeuge/testzentrale.mjs').catch(() => false)
+    ordner = e.cwd
     if (aktiv) {
       // Einzeln abgesichert: ist ein Name schon vergeben (z. B. durch eine
       // andere Mod), fehlt nur dieser Befehl, der Rest startet trotzdem.
       for (const [name, description] of [
         ['cockpit', 'Leifplanner-Cockpit öffnen (Git, Tests, Belegung)'],
         ['belegung', 'Zeigt im Cockpit, welche KI-Instanz woran arbeitet'],
-        ['tests', 'Testlauf im Hintergrund starten (empfohlen|auto|schnell|node|css|werkstatt)'],
+        ['tests', 'Testlauf im Hintergrund starten (empfohlen|rote|auto|schnell|node|css|werkstatt)'],
         ['prueflauf', 'Zeigt live, welche Release-Prüfung gerade läuft, mit Ausgabe'],
         ['werkstatt', 'Plugin-Werkstatt lokal starten oder beenden (start|stopp|tests)'],
       ] as const) {
@@ -590,7 +686,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Text } = $.ui.resolve(e)
+    const { Box, Button, Input, Text } = $.ui.resolve(e)
     if (!aktiv) {
       return <Text dimColor>Kein Leifplanner-Ordner (werkzeuge/testzentrale.mjs fehlt).</Text>
     }
@@ -598,95 +694,220 @@ export const register: Register = (on, options) => {
     const l = await read($, lauf)
     const b = await read($, belegung)
     const w = await read($, werkstatt)
+    const pl = await read($, prueflauf)
     const zeigeRuhende = await read($, ruhendeOffen)
     const zeigeNachrichten = await read($, nachrichtenOffen)
+    const schreibeAn = await read($, nachrichtAn)
+    const gesendet = await read($, nachrichtHinweis)
     const liste = hinweise(s, await read($, letzteAenderung), l, b)
     const laeuft = l !== null && l.ende === 0
     const jetzt = await $.clock.now()
-    const doppelt = doppelte(b.instanzen)
-    const aktive = b.instanzen.filter(i => i.zustand !== 'ruht')
+    const ich = await eigeneIdLesen($)
+    const aktive = chatsSortiert(b.instanzen.filter(i => i.zustand !== 'ruht'), ich)
     const ruhende = b.instanzen.filter(i => i.zustand === 'ruht')
     const emp = s?.empfehlung ?? null
     const rot = s?.tests?.fehlgeschlagen ?? 0
+    const einordnung = s?.einordnung ?? []
+    const wackelig = einordnung.filter(f => f.art === 'wackelig').length
+    const konf = konflikte(b.instanzen, ich, ordner, s?.pfade ?? [])
+    const gleich = new Set(konf.filter(k => k.gleicherOrdner).map(k => k.datei)).size
+    const anders = new Set(konf.filter(k => !k.gleicherOrdner).map(k => k.datei)).size
+    const pruefer = pl && (pl.aktiv || pl.verwaist) ? await laeuferLesen($, pl) : null
+    // Hinweise, die die Ampel schon zeigt, stehen nicht noch einmal darunter.
+    const uebrige = liste.filter(hw => !/Tests rot|ohne frischen grünen Lauf|von mehreren Chats|Commits hinter/.test(hw))
 
-    const instanzZeilen = (i: Instanz) => (
-      <Box flexDirection="column" marginBottom={1}>
-        <Text bold dimColor={i.zustand === 'ruht'}>
-          {instanzName(i)}
+    // ---- Ampel: ein Blick, je Bereich eine Zeile mit passender Aktion
+    const hinter = Number(/hinter (\d+)/.exec(s?.vorausHinter ?? '')?.[1] ?? 0)
+    const git: { farbe: Ampel; text: string } = !s
+      ? { farbe: 'subtle', text: 'lese Stand …' }
+      : s.problem
+        ? { farbe: 'error', text: s.problem }
+        : {
+            farbe: hinter > 0 ? 'warning' : 'success',
+            text: `⎇ ${s.branch} · ${s.geaendert} geändert${s.vorausHinter ? ` · ${s.vorausHinter}` : ''}`,
+          }
+    const tests = testAmpel(rot, emp?.fehlend.length ?? 0, wackelig)
+    const chats = chatAmpel(aktive.length, gleich, anders)
+    let pruef: { farbe: Ampel; text: string } = { farbe: 'subtle', text: 'kein Prüflauf bekannt' }
+    if (pl) {
+      const f = fortschritt(pl.schritte)
+      if (pl.verwaist) pruef = { farbe: 'error', text: `abgebrochen bei ${pl.abgebrochen || '?'}` }
+      else if (pl.aktiv) {
+        const vergangen = Math.max(0, jetzt - pl.laufStart)
+        const sch = laufEinschaetzung(vergangen, pl.ueblich?.[pl.laufend])
+        pruef = {
+          farbe: sch.lang ? 'error' : 'warning',
+          text: `${pl.laufend} ${dauerText(vergangen)}${sch.bekannt ? `/~${dauerText(vergangen + sch.rest)}` : ''} · ${f.fertig}/${f.gesamt}${pruefer ? ` · ${pruefer.eigen ? 'dein Lauf' : pruefer.name}` : ''}`,
+        }
+      } else if (f.rot) pruef = { farbe: 'error', text: `zuletzt ${f.fertig}/${f.gesamt}, ${f.rot} rot` }
+      else if (f.fertig) pruef = { farbe: 'success', text: `zuletzt ${f.fertig}/${f.gesamt} grün` }
+    }
+    const gesamt: Ampel = [git, tests, chats, pruef].some(x => x.farbe === 'error')
+      ? 'error'
+      : [git, tests, chats, pruef].some(x => x.farbe === 'warning')
+        ? 'warning'
+        : 'success'
+
+    const ampelZeile = (name: string, a: { farbe: Ampel; text: string }, knoepfe: RenderChildren[] = []) => (
+      <Box flexDirection="row" justifyContent="space-between" gap={1}>
+        <Text wrap="truncate-end">
+          <Text color={a.farbe === 'subtle' ? undefined : a.farbe} dimColor={a.farbe === 'subtle'}>
+            {PUNKT[a.farbe]}
+          </Text>{' '}
+          <Text bold>{name.padEnd(9)}</Text>
+          <Text color={a.farbe === 'error' ? 'error' : undefined} dimColor={a.farbe === 'subtle' || a.farbe === 'success'}>
+            {a.text}
+          </Text>
         </Text>
-        <Text dimColor>
-          {[i.ki, i.konto, i.branch, i.zustand === 'ruht' ? 'ruht' : 'aktiv']
-            .filter(Boolean)
-            .join(' · ')}
-        </Text>
-        {i.thema && i.titel && i.thema !== i.titel && <Text>{i.thema}</Text>}
-        {(i.dateien ?? [])
-          .filter(d => doppelt.has(d))
-          .concat((i.dateien ?? []).filter(d => !doppelt.has(d)).slice(-4))
-          .map(d => (
-            <Text color={doppelt.has(d) ? 'error' : undefined} dimColor={!doppelt.has(d)}>
-              {doppelt.has(d) ? '⚠ ' : '  '}
-              {d}
-            </Text>
-          ))}
-        {(i.dateien?.length ?? 0) > 4 && (
-          <Text dimColor> … {i.dateien?.length ?? 0} Dateien insgesamt</Text>
+        {knoepfe.length > 0 && (
+          <Box flexDirection="row" gap={1}>
+            {knoepfe}
+          </Box>
         )}
       </Box>
     )
 
+    const chatZeilen = (i: Instanz) => {
+      const istIch = i.id === ich
+      const prueft = !!pl?.aktiv && !!pl.instanz && pl.instanz === i.id
+      const meineKonflikte = konf.filter(k => k.chatId === i.id)
+      return (
+        <Box flexDirection="column" marginBottom={1}>
+          <Box flexDirection="row" justifyContent="space-between" gap={1}>
+            <Text wrap="truncate-end">
+              <Text bold color={istIch ? 'success' : undefined} dimColor={i.zustand === 'ruht'}>
+                {instanzName(i)}
+              </Text>
+              {istIch && <Text color="success"> · du</Text>}
+              {prueft && <Text color="warning"> · 🧪 prüft</Text>}
+            </Text>
+            <Box flexDirection="row" gap={1}>
+              <Text dimColor>{vorZeit(i.zuletzt, jetzt)}</Text>
+              {!istIch && i.zustand !== 'ruht' && (
+                <Button
+                  key={`msg-${i.id}`}
+                  label={schreibeAn === i.id ? '✕' : '✉'}
+                  onPress={() => update($, nachrichtAn, v => (v === i.id ? '' : i.id))}
+                />
+              )}
+            </Box>
+          </Box>
+          <Text dimColor wrap="truncate-end">
+            {[i.ki, i.konto, i.branch, i.dateien?.length ? `${i.dateien.length} Dateien` : '']
+              .filter(Boolean)
+              .join(' · ')}
+          </Text>
+          {i.thema && i.titel && i.thema !== i.titel && <Text wrap="truncate-end">{i.thema}</Text>}
+          {meineKonflikte.slice(0, 4).map(k => (
+            <Text color={k.gleicherOrdner ? 'error' : 'warning'} wrap="truncate-end">
+              {'  ⚠ '}
+              {k.datei}
+              <Text dimColor>{k.gleicherOrdner ? ' · auch bei dir, selber Ordner' : ' · auch bei dir, anderer Worktree'}</Text>
+            </Text>
+          ))}
+          {schreibeAn === i.id && (
+            <Input
+              key="msg-input"
+              label="✉ "
+              placeholder={`Nachricht an ${instanzName(i)}`}
+              submitLabel="senden"
+              autoFocus
+              onSubmit={text => void nachrichtSenden($, i, text)}
+            />
+          )}
+        </Box>
+      )
+    }
+
     return (
       <Box flexDirection="column" gap={1}>
-        <Box
-          flexDirection="column"
-          borderStyle="round"
-          borderColor={rot > 0 ? 'error' : liste.length > 0 || laeuft ? 'warning' : 'success'}
-          paddingX={1}
-        >
+        <Box flexDirection="column" borderStyle="round" borderColor={gesamt} paddingX={1}>
           <Box flexDirection="row" justifyContent="space-between">
-            <Text bold>
-              {rot > 0 ? '✗ Rot' : liste.length > 0 ? '⚠ Offen' : s === null ? '… Lese Stand' : '✓ Alles im grünen Bereich'}
+            <Text bold color={gesamt === 'success' ? 'success' : undefined}>
+              {gesamt === 'error' ? '✗ Braucht Aufmerksamkeit' : gesamt === 'warning' ? '⚠ Fast fertig' : '✓ Alles im grünen Bereich'}
             </Text>
             <Text dimColor>{s ? uhr(s.zeit) : ''}</Text>
           </Box>
-          {s !== null && (
-            <Text dimColor wrap="truncate-end">
-              ⎇ {s.branch}
-              {s.vorausHinter ? ` · ${s.vorausHinter}` : ''} · {s.geaendert} geändert
-              {s.anwendung.length ? `, ${s.anwendung.length} in anwendung/` : ''}
-            </Text>
+          {ampelZeile('Git', git, hinter > 0 && !laeuft ? [<Button key="a-fetch" label="Fetch" onPress={() => starteLauf($, 'fetch')} />] : [])}
+          {ampelZeile(
+            'Tests',
+            tests,
+            laeuft
+              ? []
+              : [
+                  ...(rot > 0 ? [<Button key="a-rote" label="↻ Rote" onPress={() => starteLauf($, 'rote')} />] : []),
+                  ...(emp && emp.fehlend.length > 0
+                    ? [<Button key="a-passend" label="▶ Passende" onPress={() => starteLauf($, 'empfohlen')} />]
+                    : []),
+                ],
           )}
-          {s?.problem ? <Text color="error">{s.problem}</Text> : null}
-          {liste.map(hinweis => (
+          {ampelZeile('Chats', chats)}
+          {ampelZeile('Prüflauf', pruef, pl ? [<Button key="a-pl" label="Öffnen" onPress={() => $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })} />] : [])}
+          {uebrige.map(hw => (
             <Text color="warning" wrap="wrap">
-              • {hinweis}
+              • {hw}
             </Text>
           ))}
         </Box>
 
         <Box flexDirection="column">
           <Text bold>Tests</Text>
-          {emp && emp.vorschlag.length > 0 ? (
-            <Box flexDirection="column">
-              <Text wrap="wrap">
-                Passend zu den Änderungen:{' '}
-                {emp.vorschlag.slice(0, 6).map((id, n) => (
-                  <Text color={emp.fehlend.includes(id) ? 'warning' : 'success'}>
-                    {n ? ', ' : ''}
-                    {emp.fehlend.includes(id) ? '○ ' : '✓ '}
-                    {id}
-                  </Text>
-                ))}
-                {emp.vorschlag.length > 6 ? <Text dimColor> +{emp.vorschlag.length - 6}</Text> : ''}
-              </Text>
-              <Text dimColor>
-                {emp.fehlend.length
-                  ? `${emp.fehlend.length} davon ohne frischen grünen Lauf (○).`
-                  : 'Alle frisch grün.'}
-              </Text>
+          {einordnung.length > 0 && (
+            <Box flexDirection="column" marginBottom={1}>
+              {einordnung.map(f => (
+                <Box flexDirection="column">
+                  <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                    <Text color="error" bold wrap="truncate-end">
+                      ✗ {f.id}
+                    </Text>
+                    <Text color={f.art === 'wackelig' ? 'warning' : 'error'} dimColor={f.art === 'rot'}>
+                      {EINORDNUNG_TEXT[f.art]}
+                      {f.anzahl > 1 ? ` · ${f.anzahl}×` : ''}
+                    </Text>
+                  </Box>
+                  {(f.verlauf || f.seit) && (
+                    <Text dimColor>
+                      {'   '}
+                      {f.verlauf ? `Verlauf ${f.verlauf}` : ''}
+                      {f.seit ? `${f.verlauf ? ' · ' : ''}seit ${datumKurz(f.seit)}` : ''}
+                      {f.agents.length ? ` · ${f.agents.join(', ')}` : ''}
+                    </Text>
+                  )}
+                  {f.beispiel && (
+                    <Text color="error" dimColor wrap="truncate-end">
+                      {'   '}
+                      {f.beispiel}
+                    </Text>
+                  )}
+                </Box>
+              ))}
+              {wackelig > 0 && (
+                <Text dimColor wrap="wrap">
+                  Wackelig heißt: derselbe Test war zuletzt mal grün, mal rot. Erst nochmal laufen lassen, dann auf Timing prüfen.
+                </Text>
+              )}
             </Box>
+          )}
+          {emp && emp.vorschlag.length > 0 ? (
+            <Text wrap="wrap">
+              <Text dimColor>Passend zu den Änderungen: </Text>
+              {emp.vorschlag.slice(0, 6).map((id, n) => (
+                <Text color={emp.fehlend.includes(id) ? 'warning' : 'success'}>
+                  {n ? ', ' : ''}
+                  {emp.fehlend.includes(id) ? '○ ' : '✓ '}
+                  {id}
+                </Text>
+              ))}
+              {emp.vorschlag.length > 6 ? <Text dimColor> +{emp.vorschlag.length - 6}</Text> : ''}
+            </Text>
           ) : (
             <Text dimColor>{emp ? 'Keine passenden Tests für die Änderungen.' : 'Empfehlung nicht lesbar.'}</Text>
+          )}
+          {emp && emp.luecken.length > 0 && (
+            <Text color="warning" wrap="truncate-end">
+              Ohne Oberflächentest: {emp.luecken.slice(0, 3).join(', ')}
+              {emp.luecken.length > 3 ? ` +${emp.luecken.length - 3}` : ''}
+            </Text>
           )}
           <Box flexDirection="row" gap={1} flexWrap="wrap">
             {emp && emp.fehlend.length > 0 && !laeuft && (
@@ -696,7 +917,10 @@ export const register: Register = (on, options) => {
                 onPress={() => starteLauf($, 'empfohlen')}
               />
             )}
-            <Button key="auto" label="Tests auto" onPress={() => starteLauf($, 'auto')} />
+            {rot > 0 && !laeuft && (
+              <Button key="rote" label={`↻ ${rot} rote nochmal`} onPress={() => starteLauf($, 'rote')} />
+            )}
+            <Button key="auto" label="Auto" onPress={() => starteLauf($, 'auto')} />
             <Button key="schnell" label="Schnell" onPress={() => starteLauf($, 'schnell')} />
             <Button key="node" label="Node geändert" onPress={() => starteLauf($, 'node')} />
             <Button key="css" label="CSS-Lint" onPress={() => starteLauf($, 'css')} />
@@ -710,6 +934,12 @@ export const register: Register = (on, options) => {
                   ? `läuft ${dauer(jetzt - l.start)}`
                   : `${l.code === 0 ? 'bestanden' : `fehlgeschlagen (${l.code ?? '?'})`} um ${uhr(l.ende)}`}
               </Text>
+              {(l.fehler ?? []).map(z => (
+                <Text color="error" dimColor wrap="truncate-end">
+                  {'  '}
+                  {z}
+                </Text>
+              ))}
               <Text dimColor wrap="truncate-end">
                 {l.zeile}
               </Text>
@@ -723,11 +953,6 @@ export const register: Register = (on, options) => {
               {` · ${s.tests.veraltet} veraltet · ${s.tests.offen} nie gelaufen`}
             </Text>
           ) : null}
-          {s?.tests && s.tests.fehler.length > 0 && (
-            <Text color="error" wrap="wrap">
-              rot: {s.tests.fehler.join(', ')}
-            </Text>
-          )}
           {s?.nodeLauf && (
             <Text dimColor>
               Node-Lauf {uhr(Date.parse(s.nodeLauf.zeit))}:{' '}
@@ -738,10 +963,11 @@ export const register: Register = (on, options) => {
         </Box>
 
         <Box flexDirection="column">
-          <Text bold>Belegung</Text>
+          <Text bold>Chats</Text>
           {b.fehler && <Text color="error">{b.fehler}</Text>}
           {aktive.length === 0 && !b.fehler && <Text dimColor>Keine aktive Instanz eingetragen.</Text>}
-          {aktive.map(instanzZeilen)}
+          {gesendet && <Text color={gesendet.startsWith('✓') ? 'success' : 'warning'}>{gesendet}</Text>}
+          {aktive.map(chatZeilen)}
           {ruhende.length > 0 && (
             <Box flexDirection="column">
               <Button
@@ -749,7 +975,7 @@ export const register: Register = (on, options) => {
                 label={zeigeRuhende ? `${ruhende.length} ruhende ausblenden` : `${ruhende.length} ruhende zeigen`}
                 onPress={() => update($, ruhendeOffen, v => !v)}
               />
-              {zeigeRuhende && ruhende.map(instanzZeilen)}
+              {zeigeRuhende && ruhende.map(chatZeilen)}
             </Box>
           )}
         </Box>

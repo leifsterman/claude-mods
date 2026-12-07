@@ -19,17 +19,39 @@ export type Empfehlung = {
   luecken: string[]
 }
 
+export type Einordnung = {
+  id: string
+  art: 'wackelig' | 'wiederkehrend' | 'neu' | 'rot'
+  /** Wie oft derselbe Fehler auftrat (bekannte-fehler.json), 0 unbekannt. */
+  anzahl: number
+  seit: string
+  beispiel: string
+  agents: string[]
+  /** Letzte Läufe, ✓/✗, ältester zuerst. */
+  verlauf: string
+}
+
+export type Konflikt = {
+  datei: string
+  chatId: string
+  chat: string
+  gleicherOrdner: boolean
+}
+
 export type Stand = {
   zeit: number
   branch: string
   vorausHinter: string
   geaendert: number
   anwendung: string[]
+  /** Alle geänderten Pfade laut git status (höchstens 300). */
+  pfade: string[]
   swGeaendert: boolean
   changelogGeaendert: boolean
   tests: TestStand | null
   nodeLauf: NodeLauf | null
   empfehlung: Empfehlung | null
+  einordnung: Einordnung[]
   problem: string
 }
 
@@ -39,6 +61,8 @@ export type Lauf = {
   zeile: string
   ende: number
   code: number | null
+  /** Letzte Fehlerzeilen der Ausgabe. */
+  fehler?: string[]
 }
 
 export type Instanz = {
@@ -50,6 +74,7 @@ export type Instanz = {
   branch?: string
   ordner?: string
   chatId?: string
+  zuletzt?: string
   dateien?: string[]
   zustand: string
 }
@@ -144,6 +169,8 @@ declare module 'claude-code' {
       nachrichtenOffen: boolean
       werkstatt: Shaped<Werkstatt | null>
       letzteAenderung: number
+      nachrichtAn: string
+      nachrichtHinweis: string
       prueflauf: Shaped<Prueflauf | null>
     }
   }

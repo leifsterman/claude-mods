@@ -31,6 +31,11 @@ const VORSCHLAG = JSON.stringify({
   luecken: ['anwendung/js/neu.js'],
 })
 
+const FEHLER = JSON.stringify([
+  { signatur: 'e2e:kern#1', werkzeug: 'e2e:kern', erstmals: '2026-11-20T10:00:00.000Z', zuletzt: '2026-11-25T09:00:00.000Z', anzahl: 3, agents: ['claude', 'codex'], beispiel: '✘ handy-<n> › Kern: Aufgabe anlegen (ui<pfad>:<n>) · Error: expect(locator).toBeVisible() failed', behoben: null },
+  { signatur: 'ui:navigation#2', werkzeug: 'ui:navigation', erstmals: '2026-11-25T08:00:00.000Z', zuletzt: '2026-11-25T08:00:00.000Z', anzahl: 1, agents: ['claude'], beispiel: '✘ Navigation springt', behoben: null },
+])
+
 const BELEGUNG = JSON.stringify({
   eintraege: [
     { id: 'a1', titel: 'leifplanner 09 - Protokoll', ki: 'claude', zustand: 'aktiv', dateien: ['werkzeuge/belegung.mjs', 'AGENTS.md'] },
@@ -67,6 +72,7 @@ test('Hinweise nennen Überschneidung, SW-Cache, Changelog, rote und fehlende Te
     tests: testzentraleAuswerten(STATUS),
     nodeLauf: { zeit: '2026-11-25T10:00:00.000Z', erfolgreich: true, bestanden: 5, fehlgeschlagen: 0 },
     empfehlung: null,
+    einordnung: [],
     problem: '',
   }
   const liste = hinweise(stand, Date.parse('2026-11-25T11:00:00.000Z'), null, belegungAuswerten(BELEGUNG))
@@ -99,14 +105,23 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
       ? GIT
       : argv.includes('vorschlag')
         ? VORSCHLAG
-        : argv.includes('testzentrale')
-          ? STATUS
-        : BELEGUNG
+        : argv.includes('fehler')
+          ? FEHLER
+          : argv.includes('testzentrale')
+            ? STATUS
+            : BELEGUNG
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
+  const gesendet: string[] = []
+  on('session.send', (_, e) => {
+    gesendet.push(`${e.to}: ${e.text}`)
+    return { isDelivered: true as const }
+  })
+  on('session.id', () => ({ value: 'a1' }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
   on('clock.now', () => ({ value: Date.parse('2026-11-25T12:00:00.000Z') }))
   on('clock.every', () => ({ value: undefined }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
@@ -129,12 +144,25 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
         view: {},
       },
     })
-    expect((await ui.find({ type: 'Text', text: /profilbild-rick-rig/ }))?.text).toBe(
-      '⎇ profilbild-rick-rig · voraus 6, hinter 53 · 3 geändert, 2 in anwendung/',
-    )
-    expect(await ui.find({ type: 'Text', text: /rot: e2e:kern/ })).toBeTruthy()
+    // Ampel: je Bereich eine Zeile mit Aktion.
+    expect(await ui.find({ type: 'Text', text: /✗ Braucht Aufmerksamkeit/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Git .*profilbild-rick-rig · 3 geändert · voraus 6, hinter 53/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'a-fetch' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Tests .*8 rot · 1 zu testen/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'a-rote' })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Chats .*2 aktiv/ })).toBeTruthy()
+    // Rote Tests eingeordnet, mit Fehlerzeile.
+    expect(await ui.find({ type: 'Text', text: /✗ e2e:kern/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /wiederkehrend · 3×/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /neu seit heute/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Kern: Aufgabe anlegen · Error/ })).toBeTruthy()
+    expect((await ui.find({ type: 'Button', key: 'rote' }))?.props.label).toBe('↻ 8 rote nochmal')
+    // Chats: eigener zuerst, Überschneidung beim anderen, Nachricht per ✉.
+    expect(await ui.find({ type: 'Text', text: /· du/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /leifplanner 10 - Main/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /⚠ AGENTS\.md/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'msg-b2' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'msg-a1' })).toBeFalsy()
     expect(await ui.find({ type: 'Button', key: 'auto' })).toBeTruthy()
     // Ruhende Chats und Nachrichten sind zugeklappt.
     expect(await ui.find({ type: 'Text', text: /leifplanner 08 - Ruhig/ })).toBeFalsy()
@@ -143,7 +171,15 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
     // Empfehlung: passender Test ohne frischen Lauf, mit eigenem Startknopf.
     expect((await ui.find({ type: 'Button', key: 'empfohlen' }))?.props.label).toBe('▶ ui:ziele starten')
     expect(await ui.find({ type: 'Text', text: /○ ui:ziele/ })).toBeTruthy()
-    expect(await ui.find({ type: 'Text', text: /✗ Rot/ })).toBeTruthy()
+    expect(await ui.find({ type: 'Text', text: /Ohne Oberflächentest: anwendung\/js\/neu\.js/ })).toBeTruthy()
+    if (surface === 'desktop') {
+      await ui.press({ key: 'msg-b2' })
+      expect(await ui.find({ type: 'Input', key: 'msg-input' })).toBeTruthy()
+      await ui.input({ key: 'msg-input', text: 'Bitte AGENTS.md nicht anfassen', kind: 'submit' })
+      for (let i = 0; i < 200; i++) await Promise.resolve()
+      expect(gesendet).toEqual(['b2: Bitte AGENTS.md nicht anfassen'])
+      expect(await ui.find({ type: 'Input', key: 'msg-input' })).toBeFalsy()
+    }
     await ui.unmount()
   }
 })

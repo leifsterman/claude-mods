@@ -405,7 +405,8 @@ const ZEICHEN: Record<Schritt['status'], [string, string]> = {
   abgebrochen: ['⊘', 'error'],
 }
 
-function datumKurz(ms: number): string {
+export function datumKurz(ms: number | string): string {
+  if (typeof ms === 'string') ms = Date.parse(ms) || 0
   if (!ms) return '?'
   const d = new Date(ms)
   const zwei = (n: number) => String(n).padStart(2, '0')
