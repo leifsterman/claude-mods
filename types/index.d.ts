@@ -64,6 +64,14 @@ export type Belegung = {
   geholt?: string
 }
 
+export type Werkstatt = {
+  laeuft: boolean
+  start: number
+  zeile: string
+  url: string
+  code: number | null
+}
+
 export type Pflicht = {
   id: string
   titel: string
@@ -102,7 +110,10 @@ declare module 'claude-code' {
       stand: Shaped<Stand | null>
       lauf: Shaped<Lauf | null>
       belegung: Shaped<Belegung>
-      bandVersteckt: boolean
+      bandAus: string
+      ruhendeOffen: boolean
+      nachrichtenOffen: boolean
+      werkstatt: Shaped<Werkstatt | null>
       letzteAenderung: number
       prueflauf: Shaped<Prueflauf | null>
     }

@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
 import type { Belegung, Instanz, Lauf, Nachricht, NodeLauf, Stand, TestStand } from '../types'
+import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult } from 'claude-code'
 import { beurteilen } from './waechter'
 import {
   balken,
@@ -14,8 +15,8 @@ import {
 } from './prueflauf'
 
 // Leifplanner-Cockpit: eine Mod für Git, Testzentrale, Belegung (welche
-// KI-Instanz woran arbeitet) und den Git-Wächter. Aktiv nur in einem Ordner
-// mit werkzeuge/testzentrale.mjs; der Wächter gilt überall.
+// KI-Instanz woran arbeitet), Plugin-Werkstatt und den Git-Wächter. Alles,
+// auch der Wächter, wirkt nur in einem Ordner mit werkzeuge/testzentrale.mjs.
 
 const PANE = 'leifplanner-cockpit'
 const TITEL = 'Leifplanner-Cockpit'
@@ -35,7 +36,16 @@ const belegung = atom(
 const prueflauf = atom({ plugin: 'leifplanner-cockpit', key: 'prueflauf' } as const, null, {
   shape: 'prueflauf-1',
 })
-const bandVersteckt = atom({ plugin: 'leifplanner-cockpit', key: 'bandVersteckt' } as const, false)
+// Ausgeblendet wird der Hinweis, der beim Klick oben stand; ein neuer zeigt sich wieder.
+const bandAus = atom({ plugin: 'leifplanner-cockpit', key: 'bandAus' } as const, '')
+const ruhendeOffen = atom({ plugin: 'leifplanner-cockpit', key: 'ruhendeOffen' } as const, false)
+const nachrichtenOffen = atom(
+  { plugin: 'leifplanner-cockpit', key: 'nachrichtenOffen' } as const,
+  false,
+)
+const werkstatt = atom({ plugin: 'leifplanner-cockpit', key: 'werkstatt' } as const, null, {
+  shape: 'werkstatt-1',
+})
 const letzteAenderung = atom(
   { plugin: 'leifplanner-cockpit', key: 'letzteAenderung' } as const,
   0,
@@ -52,7 +62,18 @@ const LAEUFE: Record<string, { titel: string; argv: string[] }> = {
     argv: ['node', 'werkzeuge/pruefen.mjs', '--geaendert'],
   },
   css: { titel: 'CSS-Lint', argv: ['node', 'werkzeuge/css-design-pruefen.mjs'] },
+  werkstatt: {
+    titel: 'Werkstatt-Tests',
+    argv: [
+      'node',
+      '--test',
+      'test/plugin-werkstatt.test.mjs',
+      'test/plugin-werkstatt-entwurf.test.mjs',
+      'test/plugin-pruefung.test.mjs',
+    ],
+  },
 }
+const WERKSTATT_URL = 'http://127.0.0.1:4328'
 
 // ---------- reine Auswertung ----------
 
@@ -150,6 +171,8 @@ export function hinweise(
   const doppelt = b ? doppelte(b.instanzen).size : 0
   if (doppelt > 0) aus.push(`${doppelt} Dateien von mehreren Chats geändert`)
   if (s === null) return aus
+  const hinter = Number(/hinter (\d+)/.exec(s.vorausHinter)?.[1] ?? 0)
+  if (hinter > 0) aus.push(`${hinter} Commits hinter origin: git-sync fetch/update`)
   if (s.tests && s.tests.fehlgeschlagen > 0) {
     aus.push(`${s.tests.fehlgeschlagen} Tests rot in der Testzentrale`)
   }
@@ -228,6 +251,62 @@ async function aktualisieren($: Engine): Promise<void> {
   }
 }
 
+// Belegung: alle 15 s, solange das Cockpit sichtbar ist, sonst jede Minute
+// (für den Überschneidungs-Hinweis über der Eingabe).
+let belegungTakt = 0
+async function belegungTick($: Engine): Promise<void> {
+  belegungTakt += 1
+  const sichtbar = await $.ui
+    .panes()
+    .then(p => p.some(x => x.id === PANE && x.isPlaced))
+    .catch(() => true)
+  if (sichtbar || belegungTakt % 4 === 0) await belegungHolen($)
+}
+
+let werkstattKind: HookStream<ProcessSpawnChunk, ProcessSpawnResult> | null = null
+
+async function werkstattStarten($: Engine): Promise<string> {
+  if (!aktiv) return 'Kein Leifplanner-Ordner.'
+  if (werkstattKind) return `Plugin-Werkstatt läuft schon: ${(await read($, werkstatt))?.url ?? WERKSTATT_URL}`
+  const start = await $.clock.now()
+  await update($, werkstatt, () => ({ laeuft: true, start, zeile: 'baut …', url: WERKSTATT_URL, code: null }))
+  void (async () => {
+    let code: number | null = null
+    try {
+      const kind = $.process.spawn({ argv: ['node', 'werkzeuge/plugin-werkstatt-server.mjs'] })
+      werkstattKind = kind
+      for await (const stueck of kind) {
+        const zeilen = stueck.text.split('\n').filter(z => z.trim().length > 0)
+        const letzte = zeilen[zeilen.length - 1]?.trim().slice(0, 120)
+        const url = /http:\/\/127\.0\.0\.1:\d+/.exec(stueck.text)?.[0]
+        if (url) $.ui.toast(`Plugin-Werkstatt läuft: ${url}`)
+        if (letzte || url) {
+          await update($, werkstatt, w =>
+            w ? { ...w, zeile: letzte ?? w.zeile, url: url ?? w.url } : w,
+          )
+        }
+      }
+      code = (await kind.result).code
+    } catch (fehler) {
+      const text = fehler instanceof Error ? fehler.message : String(fehler)
+      await update($, werkstatt, w => (w ? { ...w, zeile: text.slice(0, 120) } : w))
+    } finally {
+      werkstattKind = null
+    }
+    await update($, werkstatt, w => (w ? { ...w, laeuft: false, code } : w))
+  })()
+  return `Plugin-Werkstatt startet auf ${WERKSTATT_URL}. Stand im Cockpit.`
+}
+
+async function werkstattStoppen($: Engine): Promise<string> {
+  const kind = werkstattKind
+  if (!kind) return 'Plugin-Werkstatt läuft nicht.'
+  werkstattKind = null
+  await kind.return(undefined as never).catch(() => undefined)
+  await update($, werkstatt, w => (w ? { ...w, laeuft: false, zeile: 'beendet' } : w))
+  return 'Plugin-Werkstatt beendet.'
+}
+
 async function starteLauf($: Engine, art: string): Promise<string> {
   const def = LAEUFE[art]
   if (!def || !aktiv) return 'Kein Leifplanner-Ordner oder unbekannter Lauf.'
@@ -257,7 +336,7 @@ async function starteLauf($: Engine, art: string): Promise<string> {
     }
     const ende = await $.clock.now()
     await update($, lauf, l => (l ? { ...l, ende, code } : l))
-    await update($, bandVersteckt, () => false)
+    await update($, bandAus, () => '')
     $.ui.toast(
       `${def.titel}: ${code === 0 ? 'bestanden' : `fehlgeschlagen (Code ${code ?? '?'})`}`,
     )
@@ -280,21 +359,23 @@ export const register: Register = (on, options) => {
       for (const [name, description] of [
         ['cockpit', 'Leifplanner-Cockpit öffnen (Git, Tests, Belegung)'],
         ['belegung', 'Zeigt im Cockpit, welche KI-Instanz woran arbeitet'],
-        ['tests', 'Testlauf im Hintergrund starten (auto|schnell|node|css)'],
+        ['tests', 'Testlauf im Hintergrund starten (auto|schnell|node|css|werkstatt)'],
         ['prueflauf', 'Zeigt live, welche Release-Prüfung gerade läuft, mit Ausgabe'],
+        ['werkstatt', 'Plugin-Werkstatt lokal starten oder beenden (start|stopp|tests)'],
       ] as const) {
         await $.command.register({ name, description }).catch(() => undefined)
       }
       void $.ui.open({ id: PANE, title: TITEL })
       void aktualisieren($)
-      $.clock.every(15000, () => void belegungHolen($))
+      $.clock.every(15000, () => void belegungTick($))
       // Prüflauf: alle 2 s, solange ein Runner läuft; sonst alle 20 s suchen.
       let takt = 0
       $.clock.every(2000, () => {
         takt += 1
         void read($, prueflauf).then(async p => {
           const warAktiv = p?.aktiv === true
-          if (warAktiv || takt % 10 === 0) await prueflaufAktualisieren($, !warAktiv)
+          // Ohne Runner reicht alle 20 s ein Blick auf runner.lock.
+          if (warAktiv || takt % 10 === 0) await prueflaufAktualisieren($, { suche: !warAktiv })
           const jetzt = await read($, prueflauf)
           if (!warAktiv && jetzt?.aktiv) await $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })
           if (warAktiv && jetzt && !jetzt.aktiv) {
@@ -304,27 +385,41 @@ export const register: Register = (on, options) => {
           }
         })
       })
-      void prueflaufAktualisieren($, true)
+      void prueflaufAktualisieren($, { suche: true, erzwingen: true })
     }
     return started
+  })
+
+  const fehlerText = (f: { message?: string; kind: string }) => ({
+    text: `leifplanner-cockpit: ${f.message ?? f.kind}`,
   })
 
   on('command.run', { command: 'cockpit' }, async $ => {
     await $.ui.open({ id: PANE, title: TITEL })
     void aktualisieren($)
     return { text: 'Cockpit geöffnet.' }
-  })
+  }).catch((_$, _e, next) => fehlerText(next.error))
 
   on('command.run', { command: 'belegung' }, async $ => {
+    await update($, ruhendeOffen, () => true)
     await belegungHolen($)
     await $.ui.open({ id: PANE, title: TITEL })
     return { text: 'Belegung im Cockpit geöffnet.' }
-  })
+  }).catch((_$, _e, next) => fehlerText(next.error))
 
   on('command.run', { command: 'tests' }, async ($, e) => {
     const art = String(e.args ?? '').trim() || 'auto'
     return { text: await starteLauf($, art) }
-  })
+  }).catch((_$, _e, next) => fehlerText(next.error))
+
+  on('command.run', { command: 'werkstatt' }, async ($, e) => {
+    const was = String(e.args ?? '').trim() || 'start'
+    if (was === 'stopp' || was === 'stop') return { text: await werkstattStoppen($) }
+    if (was === 'tests') return { text: await starteLauf($, 'werkstatt') }
+    const text = await werkstattStarten($)
+    await $.ui.open({ id: PANE, title: TITEL })
+    return { text }
+  }).catch((_$, _e, next) => fehlerText(next.error))
 
   // Wächter: verschärft nur, ein Verbot aus den Einstellungen bleibt bestehen.
   for (const tool of ['Bash', 'PowerShell']) {
@@ -388,7 +483,9 @@ export const register: Register = (on, options) => {
     const b = await read($, belegung)
     const liste = hinweise(s, await read($, letzteAenderung), l, b)
     const laeuft = l !== null && l.ende === 0
-    if ((liste.length === 0 && !laeuft) || (await read($, bandVersteckt))) return next(e)
+    const aus = await read($, bandAus)
+    if (liste.length === 0 && !laeuft) return next(e)
+    if (!laeuft && aus !== '' && aus === liste[0]) return next(e)
 
     const { Box, Button, Text } = $.ui.resolve(e)
     return (
@@ -414,7 +511,7 @@ export const register: Register = (on, options) => {
         <Button
           key="aus"
           label="Ausblenden"
-          onPress={() => update($, bandVersteckt, () => true)}
+          onPress={() => update($, bandAus, () => liste[0] ?? '')}
         />
       </Box>
     )
@@ -428,13 +525,55 @@ export const register: Register = (on, options) => {
     const s = await read($, stand)
     const l = await read($, lauf)
     const b = await read($, belegung)
+    const w = await read($, werkstatt)
+    const zeigeRuhende = await read($, ruhendeOffen)
+    const zeigeNachrichten = await read($, nachrichtenOffen)
     const liste = hinweise(s, await read($, letzteAenderung), l, b)
     const laeuft = l !== null && l.ende === 0
     const jetzt = await $.clock.now()
     const doppelt = doppelte(b.instanzen)
+    const aktive = b.instanzen.filter(i => i.zustand !== 'ruht')
+    const ruhende = b.instanzen.filter(i => i.zustand === 'ruht')
+
+    const instanzZeilen = (i: Instanz) => (
+      <Box flexDirection="column" marginBottom={1}>
+        <Text bold dimColor={i.zustand === 'ruht'}>
+          {instanzName(i)}
+        </Text>
+        <Text dimColor>
+          {[i.ki, i.konto, i.branch, i.zustand === 'ruht' ? 'ruht' : 'aktiv']
+            .filter(Boolean)
+            .join(' · ')}
+        </Text>
+        {i.thema && i.titel && i.thema !== i.titel && <Text>{i.thema}</Text>}
+        {(i.dateien ?? [])
+          .filter(d => doppelt.has(d))
+          .concat((i.dateien ?? []).filter(d => !doppelt.has(d)).slice(-4))
+          .map(d => (
+            <Text color={doppelt.has(d) ? 'error' : undefined} dimColor={!doppelt.has(d)}>
+              {doppelt.has(d) ? '⚠ ' : '  '}
+              {d}
+            </Text>
+          ))}
+        {(i.dateien?.length ?? 0) > 4 && (
+          <Text dimColor> … {i.dateien?.length ?? 0} Dateien insgesamt</Text>
+        )}
+      </Box>
+    )
 
     return (
       <Box flexDirection="column" gap={1}>
+        {liste.length > 0 ? (
+          <Box flexDirection="column">
+            <Text bold>Hinweise</Text>
+            {liste.map(hinweis => (
+              <Text color="warning">• {hinweis}</Text>
+            ))}
+          </Box>
+        ) : (
+          s !== null && <Text color="success">✓ Keine offenen Hinweise</Text>
+        )}
+
         <Box flexDirection="row" gap={1} flexWrap="wrap">
           <Button key="neu" label="Aktualisieren" onPress={() => aktualisieren($)} />
           <Button key="auto" label="Tests auto" onPress={() => starteLauf($, 'auto')} />
@@ -458,104 +597,111 @@ export const register: Register = (on, options) => {
           </Box>
         )}
 
-        {liste.length > 0 && (
-          <Box flexDirection="column">
-            <Text bold>Hinweise</Text>
-            {liste.map(hinweis => (
-              <Text color="warning">• {hinweis}</Text>
-            ))}
-          </Box>
-        )}
-
         {s === null ? (
           <Text dimColor>Lese Stand …</Text>
         ) : (
-          <Box flexDirection="column" gap={1}>
-            <Box flexDirection="column">
-              <Text bold>Git</Text>
+          <Box flexDirection="column">
+            <Text bold>Git und Tests</Text>
+            <Text>
+              {s.branch}
+              {s.vorausHinter ? ` · ${s.vorausHinter}` : ''}
+            </Text>
+            <Text dimColor>
+              {s.geaendert} geänderte Dateien, {s.anwendung.length} in anwendung/
+            </Text>
+            {s.problem !== '' && <Text color="error">{s.problem}</Text>}
+            {s.tests ? (
               <Text>
-                {s.branch}
-                {s.vorausHinter ? ` · ${s.vorausHinter}` : ''}
-              </Text>
-              <Text dimColor>
-                {s.geaendert} geänderte Dateien, {s.anwendung.length} in anwendung/
-              </Text>
-              {s.problem !== '' && <Text color="error">{s.problem}</Text>}
-            </Box>
-
-            <Box flexDirection="column">
-              <Text bold>Testzentrale</Text>
-              {s.tests ? (
-                <Text>
-                  <Text color="success">✓ {s.tests.bestanden}</Text>
-                  {'  '}
-                  <Text color={s.tests.fehlgeschlagen > 0 ? 'error' : 'subtle'}>
-                    ✗ {s.tests.fehlgeschlagen}
-                  </Text>
-                  <Text dimColor>
-                    {'  '}veraltet {s.tests.veraltet} · offen {s.tests.offen}
-                  </Text>
+                <Text color="success">✓ {s.tests.bestanden}</Text>
+                {'  '}
+                <Text color={s.tests.fehlgeschlagen > 0 ? 'error' : 'subtle'}>
+                  ✗ {s.tests.fehlgeschlagen}
                 </Text>
-              ) : (
-                <Text dimColor>Status nicht lesbar.</Text>
-              )}
-              {s.tests && s.tests.fehler.length > 0 && (
-                <Text color="error" wrap="wrap">
-                  rot: {s.tests.fehler.join(', ')}
-                </Text>
-              )}
-              {s.nodeLauf && (
                 <Text dimColor>
-                  Node-Lauf {uhr(Date.parse(s.nodeLauf.zeit))}:{' '}
-                  {s.nodeLauf.erfolgreich ? 'ok' : 'fehlgeschlagen'}, {s.nodeLauf.bestanden}{' '}
-                  bestanden, {s.nodeLauf.fehlgeschlagen} rot
+                  {'  '}veraltet {s.tests.veraltet} · offen {s.tests.offen}
                 </Text>
-              )}
-            </Box>
+              </Text>
+            ) : (
+              <Text dimColor>Testzentrale nicht lesbar.</Text>
+            )}
+            {s.tests && s.tests.fehler.length > 0 && (
+              <Text color="error" wrap="wrap">
+                rot: {s.tests.fehler.join(', ')}
+              </Text>
+            )}
+            {s.nodeLauf && (
+              <Text dimColor>
+                Node-Lauf {uhr(Date.parse(s.nodeLauf.zeit))}:{' '}
+                {s.nodeLauf.erfolgreich ? 'ok' : 'fehlgeschlagen'}, {s.nodeLauf.bestanden}{' '}
+                bestanden, {s.nodeLauf.fehlgeschlagen} rot
+              </Text>
+            )}
           </Box>
         )}
 
         <Box flexDirection="column">
           <Text bold>Belegung</Text>
           {b.fehler && <Text color="error">{b.fehler}</Text>}
-          {b.instanzen.length === 0 && !b.fehler && (
-            <Text dimColor>Keine aktive Instanz eingetragen.</Text>
-          )}
-          {b.instanzen.map(i => (
-            <Box flexDirection="column" marginBottom={1}>
-              <Text bold dimColor={i.zustand === 'ruht'}>
-                {instanzName(i)}
-              </Text>
-              <Text dimColor>
-                {[i.ki, i.konto, i.branch, i.zustand === 'ruht' ? 'ruht' : 'aktiv']
-                  .filter(Boolean)
-                  .join(' · ')}
-              </Text>
-              {i.thema && i.titel && i.thema !== i.titel && <Text>{i.thema}</Text>}
-              {(i.dateien ?? []).slice(-6).map(d => (
-                <Text color={doppelt.has(d) ? 'error' : undefined} dimColor={!doppelt.has(d)}>
-                  {doppelt.has(d) ? '⚠ ' : '  '}
-                  {d}
-                </Text>
-              ))}
-              {(i.dateien?.length ?? 0) > 6 && (
-                <Text dimColor> … {(i.dateien?.length ?? 0) - 6} weitere</Text>
-              )}
+          {aktive.length === 0 && !b.fehler && <Text dimColor>Keine aktive Instanz eingetragen.</Text>}
+          {aktive.map(instanzZeilen)}
+          {ruhende.length > 0 && (
+            <Box flexDirection="column">
+              <Button
+                key="ruhende"
+                label={zeigeRuhende ? `${ruhende.length} ruhende ausblenden` : `${ruhende.length} ruhende zeigen`}
+                onPress={() => update($, ruhendeOffen, v => !v)}
+              />
+              {zeigeRuhende && ruhende.map(instanzZeilen)}
             </Box>
-          ))}
+          )}
         </Box>
 
         {b.nachrichten.length > 0 && (
           <Box flexDirection="column">
-            <Text bold>Nachrichten zwischen Chats</Text>
-            {b.nachrichten.map(n => (
-              <Text dimColor wrap="wrap">
-                {n.zeit.slice(11, 16)} {n.vonName ?? n.von} → {n.anName ?? n.an} ({n.art}
-                {n.zugestellt ? ', zugestellt' : ''}){n.text ? `: ${n.text.slice(0, 70)}` : ''}
-              </Text>
-            ))}
+            <Button
+              key="nachrichten"
+              label={
+                zeigeNachrichten
+                  ? 'Nachrichten ausblenden'
+                  : `${b.nachrichten.length} Nachrichten zwischen Chats`
+              }
+              onPress={() => update($, nachrichtenOffen, v => !v)}
+            />
+            {zeigeNachrichten &&
+              b.nachrichten.map(n => (
+                <Text dimColor wrap="wrap">
+                  {n.zeit.slice(5, 10)} {n.zeit.slice(11, 16)} {n.vonName ?? n.von} → {n.anName ?? n.an}
+                  {n.zugestellt ? ' ✓' : ''}
+                  {n.text ? `: ${n.text.slice(0, 90)}` : ''}
+                </Text>
+              ))}
           </Box>
         )}
+
+        <Box flexDirection="column">
+          <Text bold>Plugin-Werkstatt</Text>
+          {w?.laeuft ? (
+            <Text color="success">läuft · {w.url}</Text>
+          ) : (
+            <Text dimColor>
+              {w ? `beendet${w.code !== null && w.code !== 0 ? ` (Code ${w.code})` : ''}` : 'aus'} ·
+              lokale Werkstatt für App-Plugins
+            </Text>
+          )}
+          {w?.zeile && w.laeuft && !w.zeile.includes(w.url) && (
+            <Text dimColor wrap="truncate-end">
+              {w.zeile}
+            </Text>
+          )}
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            {w?.laeuft ? (
+              <Button key="ws-stopp" label="Werkstatt beenden" onPress={() => werkstattStoppen($)} />
+            ) : (
+              <Button key="ws-start" label="Werkstatt starten" onPress={() => werkstattStarten($)} />
+            )}
+            <Button key="ws-tests" label="Werkstatt-Tests" onPress={() => starteLauf($, 'werkstatt')} />
+          </Box>
+        </Box>
 
         {s !== null && <Text dimColor>Stand {uhr(s.zeit)}</Text>}
       </Box>

@@ -122,10 +122,19 @@ async function lockVon($: Engine, wurzel: string) {
   }
 }
 
-// Sucht unter allen Worktrees den mit laufendem Runner.
-async function suchen($: Engine): Promise<void> {
-  const r = await $.process.run(['git', 'worktree', 'list', '--porcelain'], { timeoutMs: 15000 }).catch(() => null)
-  const kandidaten = r ? worktreesAus(r.stdout) : []
+// Sucht unter allen Worktrees den mit laufendem Runner. Die Worktree-Liste
+// wird höchstens alle 2 Minuten neu gelesen; dazwischen nur runner.lock.
+let worktrees: string[] = []
+let worktreesZeit = 0
+async function suchen($: Engine, t: number): Promise<void> {
+  if (!worktrees.length || t - worktreesZeit > 120_000) {
+    const r = await $.process.run(['git', 'worktree', 'list', '--porcelain'], { timeoutMs: 15000 }).catch(() => null)
+    if (r) {
+      worktrees = worktreesAus(r.stdout)
+      worktreesZeit = t
+    }
+  }
+  const kandidaten = worktrees
   let bester = ''
   let besterStart = -1
   for (const w of kandidaten) {
@@ -155,17 +164,23 @@ async function logLesen($: Engine, id: string): Promise<string[] | null> {
   return logZeilen(text)
 }
 
-export async function prueflaufAktualisieren($: Engine, mitSuche = false): Promise<void> {
+export type Auftrag = { suche?: boolean; erzwingen?: boolean }
+
+export async function prueflaufAktualisieren($: Engine, auftrag: Auftrag = {}): Promise<void> {
   if (beschaeftigt) return
   beschaeftigt = true
   try {
     const t = await $.clock.now()
-    if (mitSuche || !ordner || t - suche > 20000) {
+    if (auftrag.suche || auftrag.erzwingen || !ordner || t - suche > 20000) {
       suche = t
-      await suchen($)
+      if (auftrag.erzwingen) worktreesZeit = 0
+      await suchen($, t)
     }
     if (!ordner) return
     const lock = await lockVon($, ordner)
+    const vorherKurz = await read($, prueflauf)
+    // Kein Runner, nichts Neues: Berichte und Katalog nicht erneut lesen.
+    if (!lock && !auftrag.erzwingen && vorherKurz && !vorherKurz.aktiv && vorherKurz.ordner === ordner) return
     const pflicht = await katalogVon($, ordner)
     const berichte = new Map<string, Bericht>()
     await Promise.all(
@@ -232,10 +247,10 @@ const ZEICHEN: Record<Schritt['status'], [string, string]> = {
 export const registerPrueflauf: Register = on => {
   on('command.run', { command: 'prueflauf' }, async $ => {
     await $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })
-    await prueflaufAktualisieren($, true)
+    await prueflaufAktualisieren($, { suche: true, erzwingen: true })
     const p = await read($, prueflauf)
     return { text: p?.aktiv ? `Prüflauf in ${p.ordner}` : 'Kein laufender Prüflauf gefunden; zeige den letzten Stand.' }
-  })
+  }).catch((_$, _e, next) => ({ text: `leifplanner-cockpit: ${next.error.message ?? next.error.kind}` }))
 
   on('ui.render', { component: 'Pane', requestId: PRUEF_PANE }, async ($, e) => {
     const { Box, Button, Text } = $.ui.resolve(e)
@@ -245,7 +260,7 @@ export const registerPrueflauf: Register = on => {
       return (
         <Box flexDirection="column" gap={1}>
           <Text dimColor>Suche laufende Prüfungen …</Text>
-          <Button key="suchen" label="Jetzt suchen" onPress={() => prueflaufAktualisieren($, true)} />
+          <Button key="suchen" label="Jetzt suchen" onPress={() => prueflaufAktualisieren($, { suche: true, erzwingen: true })} />
         </Box>
       )
     }
@@ -329,7 +344,7 @@ export const registerPrueflauf: Register = on => {
         </Box>
 
         <Box flexDirection="row" gap={1}>
-          <Button key="neu" label="Aktualisieren" onPress={() => prueflaufAktualisieren($, true)} />
+          <Button key="neu" label="Aktualisieren" onPress={() => prueflaufAktualisieren($, { suche: true, erzwingen: true })} />
           <Text dimColor>Stand {new Date(p.geholt).toLocaleTimeString('de-DE')}</Text>
         </Box>
       </Box>

@@ -1,3 +1,4 @@
+import type { CommandRunInput } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
 import {
@@ -25,6 +26,7 @@ const BELEGUNG = JSON.stringify({
   eintraege: [
     { id: 'a1', titel: 'leifplanner 09 - Protokoll', ki: 'claude', zustand: 'aktiv', dateien: ['werkzeuge/belegung.mjs', 'AGENTS.md'] },
     { id: 'b2', titel: 'leifplanner 10 - Main', ki: 'codex', zustand: 'aktiv', dateien: ['AGENTS.md'] },
+    { id: 'd4', titel: 'leifplanner 08 - Ruhig', ki: 'claude', zustand: 'ruht', dateien: ['README.md'] },
     { id: 'c3', titel: 'alt', zustand: 'beendet', dateien: ['AGENTS.md'] },
   ],
   nachrichten: [
@@ -45,7 +47,7 @@ test('git, Testzentrale und Belegung werden gelesen', async () => {
   expect(t?.offen).toBe(111)
 
   const b = belegungAuswerten(BELEGUNG)
-  expect(b.instanzen.length).toBe(2)
+  expect(b.instanzen.length).toBe(3)
   expect([...doppelte(b.instanzen)]).toEqual(['AGENTS.md'])
 })
 
@@ -58,8 +60,9 @@ test('Hinweise nennen Überschneidung, SW-Cache, Changelog, rote und fehlende Te
     problem: '',
   }
   const liste = hinweise(stand, Date.parse('2026-11-25T11:00:00.000Z'), null, belegungAuswerten(BELEGUNG))
-  expect(liste.length).toBe(5)
+  expect(liste.length).toBe(6)
   expect(liste[0]).toBe('1 Dateien von mehreren Chats geändert')
+  expect(liste.some(h => h.startsWith('53 Commits hinter origin'))).toBe(true)
   expect(liste.some(h => h.includes('sw.js'))).toBe(true)
   expect(liste.some(h => h.includes('changelog'))).toBe(true)
   expect(liste.some(h => h.includes('nicht getestet'))).toBe(true)
@@ -114,6 +117,47 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
     expect(await ui.find({ type: 'Text', text: /leifplanner 10 - Main/ })).toBeTruthy()
     expect(await ui.find({ type: 'Text', text: /⚠ AGENTS\.md/ })).toBeTruthy()
     expect(await ui.find({ type: 'Button', key: 'auto' })).toBeTruthy()
+    // Ruhende Chats und Nachrichten sind zugeklappt.
+    expect(await ui.find({ type: 'Text', text: /leifplanner 08 - Ruhig/ })).toBeFalsy()
+    expect(await ui.find({ type: 'Button', key: 'ruhende' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'ws-start' })).toBeTruthy()
     await ui.unmount()
   }
+})
+
+// Die Laufzeit der Tests kennt setTimeout; die Typen der Mod nicht.
+declare const setTimeout: (f: () => void, ms: number) => unknown
+const befehl = (command: string, args: string) =>
+  ({ command, args }) as unknown as CommandRunInput
+
+test('/werkstatt startet die Plugin-Werkstatt, /tests werkstatt ihre Tests', { timeoutMs: 30000 }, async ($, on) => {
+  const gestartet: string[] = []
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({ value: '' }))
+  on('process.run', () => ({
+    value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+  // Gestartet wird nichts: der Test hält nur fest, was gestartet würde.
+  on('process.spawn', async function* (_, e) {
+    gestartet.push(e.argv.join(' '))
+    yield { stream: 'stdout' as const, text: 'Lokale Werkstatt: http://127.0.0.1:4328' }
+    return { value: { code: 0, signal: null } }
+  })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const r = await $.command.run(befehl('werkstatt', ''))
+  expect(r.text).toContain('127.0.0.1:4328')
+  const t = await $.command.run(befehl('tests', 'werkstatt'))
+  expect(t.text).toContain('Werkstatt-Tests gestartet')
+  // Beide Läufe im Hintergrund zu Ende kommen lassen.
+  await new Promise<void>(r => setTimeout(() => r(), 500))
+  expect(gestartet.some(a => a.includes('plugin-werkstatt-server.mjs'))).toBe(true)
+  expect(gestartet.some(a => a.includes('test/plugin-werkstatt.test.mjs'))).toBe(true)
 })
