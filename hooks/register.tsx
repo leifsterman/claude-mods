@@ -8,6 +8,8 @@ import {
   balken,
   dauerText,
   fortschritt,
+  laeuferLesen,
+  laufEinschaetzung,
   PRUEF_PANE,
   PRUEF_TITEL,
   prueflaufAktualisieren,
@@ -27,14 +29,16 @@ const stand = atom({ plugin: 'leifplanner-cockpit', key: 'stand' } as const, nul
 const lauf = atom({ plugin: 'leifplanner-cockpit', key: 'lauf' } as const, null, {
   shape: 'lauf-1',
 })
+// Gleiche Quelle auch in prueflauf.tsx (Zustandsquellen gelten je Datei).
 const belegung = atom(
   { plugin: 'leifplanner-cockpit', key: 'belegung' } as const,
   { instanzen: [], nachrichten: [] } as Belegung,
   { shape: 'belegung-1' },
 )
 // Derselbe Zustand wie in prueflauf.tsx (gleiche Referenz und Form).
+// Shape muss zu prueflauf.tsx passen, sonst liest das Band einen leeren Stand.
 const prueflauf = atom({ plugin: 'leifplanner-cockpit', key: 'prueflauf' } as const, null, {
-  shape: 'prueflauf-2',
+  shape: 'prueflauf-3',
 })
 // Ausgeblendet wird der Hinweis, der beim Klick oben stand; ein neuer zeigt sich wieder.
 const bandAus = atom({ plugin: 'leifplanner-cockpit', key: 'bandAus' } as const, '')
@@ -510,12 +514,37 @@ export const register: Register = (on, options) => {
     if (pl?.aktiv) {
       const { Box: PBox, Button: PButton, Text: PText } = $.ui.resolve(e)
       const f = fortschritt(pl.schritte)
-      const dauerJetzt = (await $.clock.now()) - pl.laufStart
+      const vergangen = Math.max(0, (await $.clock.now()) - pl.laufStart)
+      const sch = laufEinschaetzung(vergangen, pl.ueblich?.[pl.laufend])
+      const wer = await laeuferLesen($, pl)
+      const rotNamen = pl.schritte
+        .filter(x => x.status === 'fehlgeschlagen' || x.status === 'teilweise')
+        .map(x => x.id)
       return (
         <PBox flexDirection="row" gap={1}>
-          <PText color={f.rot ? 'error' : 'warning'}>
-            🧪 {balken(f.gesamt ? f.fertig / f.gesamt : 0, 12)} {f.fertig}/{f.gesamt}
-            {f.rot ? ` · ${f.rot} rot` : ''} · {pl.laufend} {dauerText(dauerJetzt)}
+          <PText>
+            <PText color={sch.lang ? 'error' : 'warning'}>
+              🧪 {pl.laufend}{' '}
+              {sch.bekannt ? `${balken(sch.anteil, 8)} ${dauerText(vergangen)} / ~${dauerText(vergangen + sch.rest)}` : dauerText(vergangen)}
+              {sch.lang ? ' · länger als sonst' : ''}
+            </PText>
+            {wer && (
+              <PText color={wer.eigen ? 'success' : undefined} dimColor={!wer.eigen}>
+                {' · '}
+                {wer.eigen ? 'dein Lauf' : `${wer.sicher ? '' : '≈ '}${wer.name}`}
+              </PText>
+            )}
+            <PText dimColor>
+              {' · Pflicht '}
+              {f.fertig}/{f.gesamt}
+            </PText>
+            {f.rot > 0 && (
+              <PText color="error">
+                {' · '}
+                {f.rot} rot ({rotNamen.slice(0, 2).join(', ')}
+                {rotNamen.length > 2 ? ' …' : ''})
+              </PText>
+            )}
           </PText>
           <PButton key="pl" label="Prüflauf" onPress={() => $.ui.open({ id: PRUEF_PANE, title: PRUEF_TITEL })} />
         </PBox>

@@ -49,6 +49,7 @@ export type Instanz = {
   thema?: string
   branch?: string
   ordner?: string
+  chatId?: string
   dateien?: string[]
   zustand: string
 }
@@ -124,6 +125,12 @@ export type Prueflauf = {
   lockStart: number
   /** Letzte Änderung der Live-Ausgabe (ms), 0 unbekannt. */
   logZeit: number
+  /** Wer den Lauf gestartet hat, aus runner.lock ('' unbekannt). */
+  agent: string
+  instanz: string
+  chat: string
+  /** Übliche Dauer je Prüfung (Median der letzten Läufe, ms), aus nutzung.jsonl. */
+  ueblich: Record<string, number>
 }
 
 declare module 'claude-code' {

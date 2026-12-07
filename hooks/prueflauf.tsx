@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface as Engine, Register } from 'claude-code'
 
-import type { Pflicht, Prueflauf, Schritt } from '../types'
+import type { Belegung, Instanz, Pflicht, Prueflauf, Schritt } from '../types'
 
 // Prüflauf: zeigt live, welche Pflichtprüfung der Prüfzentrale-Runner
 // (werkzeuge/pruefzentrale-runner.mjs) gerade ausführt, samt Ausgabe.
@@ -18,7 +18,7 @@ const FEHLER_ZEILE = /^\s*(✘|✖|not ok|FAIL|Error:|Test timeout)/
 export const prueflauf = atom(
   { plugin: 'leifplanner-cockpit', key: 'prueflauf' } as const,
   null,
-  { shape: 'prueflauf-2' },
+  { shape: 'prueflauf-3' },
 )
 
 // ---------- reine Auswertung ----------
@@ -97,6 +97,73 @@ export function worktreesAus(text: string): string[] {
     .map(z => z.slice(9).trim())
 }
 
+// Übliche Dauer je Prüfung: Median der letzten 5 vollen Läufe (Schnellmodus
+// mit einzelnem Projekt zählt nicht, der ist kürzer).
+export function ueblicheDauern(text: string): Record<string, number> {
+  const je = new Map<string, number[]>()
+  for (const z of text.split(/\r?\n/)) {
+    if (!z.trim()) continue
+    try {
+      const o = JSON.parse(z) as { werkzeug?: string; dauer_ms?: number; projekt?: string; status?: string }
+      if (!o.werkzeug || o.projekt || typeof o.dauer_ms !== 'number' || o.dauer_ms <= 0) continue
+      if (o.status === 'offen') continue
+      const l = je.get(o.werkzeug) ?? []
+      l.push(o.dauer_ms)
+      je.set(o.werkzeug, l)
+    } catch {
+      /* kaputte Zeile */
+    }
+  }
+  const aus: Record<string, number> = {}
+  for (const [w, l] of je) {
+    const letzte = l.slice(-5).sort((a, b) => a - b)
+    aus[w] = letzte[Math.floor(letzte.length / 2)] ?? 0
+  }
+  return aus
+}
+
+// Wie weit ist die laufende Prüfung, gemessen an ihrer üblichen Dauer?
+export function laufEinschaetzung(vergangen: number, ueblich: number | undefined) {
+  if (!ueblich || ueblich <= 0) return { anteil: 0, rest: 0, lang: false, bekannt: false }
+  return {
+    anteil: Math.min(1, vergangen / ueblich),
+    rest: Math.max(0, ueblich - vergangen),
+    lang: vergangen > ueblich * 1.5 + 60_000,
+    bekannt: true,
+  }
+}
+
+const pfadNorm = (a: string) => a.replaceAll('\\', '/').toLowerCase().replace(/\/+$/, '')
+const pfadGleich = (a?: string, b?: string) => !!a && !!b && pfadNorm(a) === pfadNorm(b)
+
+export function kurzerChatName(i: Instanz, max = 34): string {
+  const roh = (i.titel || i.thema || `${i.ki ?? 'KI'} ${i.id.slice(0, 8)}`).replace(/^leifplanner\s+/i, '')
+  return roh.length > max ? `${roh.slice(0, max - 1).trimEnd()}…` : roh
+}
+
+// Welcher Chat hat den Lauf gestartet? Sicher über die Kennung in runner.lock,
+// sonst (ältere Locks) geschätzt über Ordner und KI der aktiven Chats.
+export type Laeufer = { name: string; sicher: boolean; eigen: boolean }
+export function laeuferVon(
+  p: Pick<Prueflauf, 'instanz' | 'chat' | 'agent' | 'ordner'>,
+  instanzen: Instanz[],
+  eigeneId: string,
+): Laeufer | null {
+  if (p.instanz || p.chat) {
+    const eigen = !!p.instanz && p.instanz === eigeneId
+    const i = instanzen.find(x => (!!p.instanz && x.id === p.instanz) || (!!p.chat && x.chatId === p.chat))
+    if (i) return { name: kurzerChatName(i), sicher: true, eigen }
+    return { name: eigen ? 'dieser Chat' : `${p.agent || 'KI'}, nicht angemeldet`, sicher: true, eigen }
+  }
+  const passend = instanzen.filter(
+    x => x.zustand !== 'ruht' && pfadGleich(x.ordner, p.ordner) && (!p.agent || !x.ki || x.ki === p.agent),
+  )
+  const erster = passend[0]
+  if (passend.length === 1 && erster) return { name: kurzerChatName(erster), sicher: false, eigen: erster.id === eigeneId }
+  if (passend.length > 1) return { name: `einer von ${passend.length} Chats`, sicher: false, eigen: false }
+  return p.agent ? { name: p.agent, sicher: false, eigen: false } : null
+}
+
 // ---------- Wirkung ----------
 
 const katalogCache = new Map<string, Pflicht[]>()
@@ -140,9 +207,30 @@ async function prozessLebt($: Engine, pid: number | undefined, t: number): Promi
   return lebt
 }
 
+type Lock = { werkzeug?: string; start?: string; pid?: number; agent?: string; instanz?: string; chat?: string }
+
+// nutzung.jsonl: höchstens alle 5 Minuten und nur das Ende lesen.
+let ueblichOrdner = ''
+let ueblichZeit = 0
+let ueblichWerte: Record<string, number> = {}
+async function ueblichVon($: Engine, wurzel: string, t: number): Promise<Record<string, number>> {
+  if (ueblichOrdner === wurzel && t - ueblichZeit < 300_000) return ueblichWerte
+  const pfad = `${wurzel}/${BERICHTE}/nutzung.jsonl`
+  const st = await $.fs.stat(pfad).catch(() => null)
+  let text = ''
+  if (st) {
+    const offset = Math.max(0, st.size - 64_000)
+    text = await $.fs.read(pfad, { offset, length: st.size - offset }).catch(() => '')
+  }
+  ueblichWerte = ueblicheDauern(text)
+  ueblichOrdner = wurzel
+  ueblichZeit = t
+  return ueblichWerte
+}
+
 async function lockVon($: Engine, wurzel: string) {
   try {
-    return JSON.parse(await $.fs.read(`${wurzel}/${BERICHTE}/runner.lock`)) as { werkzeug?: string; start?: string; pid?: number }
+    return JSON.parse(await $.fs.read(`${wurzel}/${BERICHTE}/runner.lock`)) as Lock
   } catch {
     return null
   }
@@ -192,6 +280,24 @@ async function logLesen($: Engine, id: string): Promise<string[] | null> {
   logId = id
   logGroesse = st.size
   return logZeilen(text)
+}
+
+// Belegung der Chats; geschrieben vom Cockpit, gelesen auch vom Prüflauf.
+// Gleiche Quelle wie in register.tsx; hier nur gelesen.
+const belegung = atom(
+  { plugin: 'leifplanner-cockpit', key: 'belegung' } as const,
+  { instanzen: [], nachrichten: [] } as Belegung,
+  { shape: 'belegung-1' },
+)
+
+export async function laeuferLesen($: Engine, p: Prueflauf): Promise<Laeufer | null> {
+  let eigene = ''
+  try {
+    eigene = await $.session.id()
+  } catch {
+    /* ohne Kennung: kein „dein Lauf“ */
+  }
+  return laeuferVon(p, (await read($, belegung)).instanzen, eigene)
 }
 
 export type Auftrag = { suche?: boolean; erzwingen?: boolean }
@@ -272,6 +378,10 @@ export async function prueflaufAktualisieren($: Engine, auftrag: Auftrag = {}): 
       abgebrochen,
       lockStart: Date.parse(lockRoh?.start ?? '') || 0,
       logZeit,
+      agent: (verwaist ? lockRoh?.agent : lock?.agent) ?? '',
+      instanz: (verwaist ? lockRoh?.instanz : lock?.instanz) ?? '',
+      chat: (verwaist ? lockRoh?.chat : lock?.chat) ?? '',
+      ueblich: await ueblichVon($, ordner, t),
     }
     await update($, prueflauf, () => neu)
     const f = fortschritt(schritte)
@@ -339,6 +449,9 @@ export const registerPrueflauf: Register = on => {
           ? '🧪 Prüflauf beendet, rot'
           : '🧪 Prüflauf'
     const rahmen = p.verwaist || f.rot ? 'error' : p.aktiv ? 'warning' : 'success'
+    const wer = p.aktiv || p.verwaist ? await laeuferLesen($, p) : null
+    const vergangen = laufendSchritt ? jetzt - (p.laufStart || laufendSchritt.start || jetzt) : 0
+    const schaetzung = laufEinschaetzung(vergangen, laufendSchritt ? p.ueblich?.[laufendSchritt.id] : undefined)
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -361,11 +474,26 @@ export const registerPrueflauf: Register = on => {
               <Text dimColor>Kein Prozess mehr da. Der nächste Prüflauf räumt runner.lock selbst auf.</Text>
             </Box>
           ) : laufendSchritt ? (
-            <Text color="warning">
-              ▶ {laufendSchritt.titel} · {dauerText(jetzt - (p.laufStart || laufendSchritt.start || jetzt))}
-            </Text>
+            <Box flexDirection="column">
+              <Text color="warning">
+                ▶ {laufendSchritt.titel} · {dauerText(vergangen)}
+                {schaetzung.bekannt && <Text dimColor> von üblich ~{dauerText(vergangen + schaetzung.rest)}</Text>}
+              </Text>
+              {schaetzung.lang && (
+                <Text color="warning">⏱ Läuft deutlich länger als sonst.</Text>
+              )}
+            </Box>
           ) : (
             <Text dimColor>{p.aktiv ? 'Runner aktiv …' : 'Kein Runner aktiv.'}</Text>
+          )}
+          {wer && (
+            <Text>
+              <Text dimColor>{p.verwaist ? 'Gestartet von ' : 'Prüft gerade: '}</Text>
+              <Text bold={wer.eigen} color={wer.eigen ? 'success' : undefined}>
+                {wer.eigen ? `${wer.name} (dieser Chat)` : wer.name}
+              </Text>
+              {!wer.sicher && <Text dimColor> (geschätzt)</Text>}
+            </Text>
           )}
           {still && (
             <Text color="warning">
