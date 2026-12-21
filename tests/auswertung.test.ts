@@ -7,6 +7,7 @@ import {
   chatsSortiert,
   fehlerEinordnen,
   fehlerSammeln,
+  leifuiUrteil,
   konflikte,
   nutzungLesen,
   testAmpel,
@@ -88,4 +89,21 @@ test('Fehlerzeilen aus der Lauf-Ausgabe', () => {
   const f = fehlerSammeln([], '\u001b[31m✘ desktop › Liste\u001b[39m\nok 1 - geht\nnot ok 2 - kaputt\n  Error: weg\n')
   expect(f).toEqual(['✘ desktop › Liste', 'not ok 2 - kaputt', 'Error: weg'])
   expect(fehlerSammeln(f, 'FAIL x\nFAIL y', 3)).toEqual(['Error: weg', 'FAIL x', 'FAIL y'])
+})
+
+test('LeifUI-Urteil: Freigabe, Sperre mit den ersten Rückschritten, sonst nichts', () => {
+  const frei = leifuiUrteil('# Verbesserungsprüfung\n\n**Freigabe:** keine belastbare Verschlechterung.\n\n## Besser\n\n- handy/rechts · **aufgabe-abhaken** · Warten: 0,5 → 0,3\n')
+  expect(frei).toEqual({ gesperrt: false, text: 'Freigabe: keine belastbare Verschlechterung.', schlechter: [] })
+  const gesperrt = leifuiUrteil(
+    '# Verbesserungsprüfung\n\n**Gesperrt:** 2 belastbare Verschlechterung(en).\n\n## Schlechter\n\n' +
+      '- handy/rechts · **aufgabe-anlegen** · Taps: 1 → 2 (ohne Streuung), n 5/5\n' +
+      '- handy/links · **aufgabe-anlegen** · Daumenweg: 64 → 110,5 (ohne Streuung), n 5/5\n\n## Besser\n\n- x\n',
+  )
+  expect(gesperrt?.gesperrt).toBe(true)
+  expect(gesperrt?.text).toBe('Gesperrt: 2 belastbare Verschlechterung(en).')
+  expect(gesperrt?.schlechter).toEqual([
+    'aufgabe-anlegen · Taps: 1 → 2 (ohne Streuung), n 5/5',
+    'handy/links · aufgabe-anlegen · Daumenweg: 64 → 110,5 (ohne Streuung), n 5/5',
+  ])
+  expect(leifuiUrteil('kein Bericht')).toBe(null)
 })

@@ -18,6 +18,7 @@ import {
   testAmpel,
   verlaufAus,
   vorZeit,
+  leifuiUrteil,
 } from './auswertung'
 import { chatKarteSvg, kachelnSvg, verlaufSvg, type Kachel } from './grafik'
 import type { HookStream, ProcessSpawnChunk, ProcessSpawnResult, RenderChildren } from 'claude-code'
@@ -69,6 +70,7 @@ const nachrichtenOffen = atom(
 const werkstatt = atom({ plugin: 'leifplanner-cockpit', key: 'werkstatt' } as const, null, {
   shape: 'werkstatt-1',
 })
+const leifui = atom({ plugin: 'leifplanner-cockpit', key: 'leifui' } as const, null, { shape: 'leifui-1' })
 // Chat, an den gerade eine Nachricht geschrieben wird ('' keiner).
 const nachrichtAn = atom({ plugin: 'leifplanner-cockpit', key: 'nachrichtAn' } as const, '')
 // Automatik: passende Tests nach Änderungen selbst starten.
@@ -103,6 +105,23 @@ const LAEUFE: Record<string, { titel: string; argv: string[] }> = {
       'test/plugin-pruefung.test.mjs',
     ],
   },
+}
+// LeifUI (leifui/): fairer Vergleich mit frei zugänglichen Apps und Vorher/Nachher-Sperre.
+// Gleiche Aufrufe wie die npm-Skripte leifui:vergleich und leifui:verbesserung,
+// direkt mit node, damit es auch unter Windows ohne npm.cmd startet.
+const LEIFUI_APP = ['--app', 'werkzeuge/leifui-vergleich-app.mjs']
+const VERBESSERUNG = 'werkzeuge/berichte/verbesserung'
+LAEUFE.vergleich = {
+  titel: 'LeifUI-Vergleich',
+  argv: ['node', 'leifui/src/vergleich.mjs', ...LEIFUI_APP, '--ausgabe', 'werkzeuge/berichte/vergleich'],
+}
+LAEUFE.vorher = {
+  titel: 'LeifUI: Vorher messen',
+  argv: ['node', 'leifui/src/verbesserung.mjs', ...LEIFUI_APP, '--ausgabe', VERBESSERUNG, '--vorher-messen'],
+}
+LAEUFE.verbesserung = {
+  titel: 'LeifUI: Verbesserung prüfen',
+  argv: ['node', 'leifui/src/verbesserung.mjs', ...LEIFUI_APP, '--ausgabe', VERBESSERUNG],
 }
 const WERKSTATT_URL = 'http://127.0.0.1:4328'
 
@@ -316,6 +335,7 @@ async function aktualisieren($: Engine): Promise<void> {
       problem: git === null ? 'git status nicht lesbar' : '',
     }
     await update($, stand, () => neu)
+    await leifuiHolen($)
     const rot = neu.tests?.fehlgeschlagen ?? 0
     const fehlt = neu.empfehlung?.fehlend.length ?? 0
     $.ui.status(
@@ -324,6 +344,21 @@ async function aktualisieren($: Engine): Promise<void> {
   } finally {
     ermittelt = false
   }
+}
+
+// LeifUI: Vorher-Messung vorhanden? Urteil der letzten Verbesserungsprüfung.
+async function leifuiHolen($: Engine): Promise<void> {
+  if (!(await $.fs.exists('leifui/src/verbesserung.mjs').catch(() => false))) return
+  const [vorher, bericht] = await Promise.all([
+    $.fs.stat(`${VERBESSERUNG}/vorher.json`).catch(() => null),
+    $.fs.stat(`${VERBESSERUNG}/bericht.md`).catch(() => null),
+  ])
+  const text = bericht ? await $.fs.read(`${VERBESSERUNG}/bericht.md`).catch(() => '') : ''
+  const u = text ? leifuiUrteil(text) : null
+  await update($, leifui, () => ({
+    vorher: vorher?.mtimeMs ?? 0,
+    urteil: u && bericht ? { ...u, zeit: bericht.mtimeMs } : null,
+  }))
 }
 
 // Ende von nutzung.jsonl (Verlauf je Prüfung, für „wackelig“).
@@ -566,6 +601,7 @@ export const register: Register = (on, options) => {
         ['tests', 'Testlauf im Hintergrund starten (empfohlen|rote|auto|schnell|node|css|werkstatt)'],
         ['prueflauf', 'Zeigt live, welche Release-Prüfung gerade läuft, mit Ausgabe'],
         ['werkstatt', 'Plugin-Werkstatt lokal starten oder beenden (start|stopp|tests)'],
+        ['leifui', 'LeifUI im Hintergrund: vergleich | vorher | pruefen (Verbesserung prüfen)'],
       ] as const) {
         await $.command.register({ name, description }).catch(() => undefined)
       }
@@ -617,6 +653,13 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'tests' }, async ($, e) => {
     const art = String(e.args ?? '').trim() || 'empfohlen'
+    return { text: await starteLauf($, art) }
+  }).catch((_$, _e, next) => fehlerText(next.error))
+
+  on('command.run', { command: 'leifui' }, async ($, e) => {
+    const was = String(e.args ?? '').trim() || 'pruefen'
+    const art = { vergleich: 'vergleich', vorher: 'vorher', pruefen: 'verbesserung', verbesserung: 'verbesserung' }[was]
+    if (!art) return { text: 'Unbekannt. /leifui vergleich | vorher | pruefen' }
     return { text: await starteLauf($, art) }
   }).catch((_$, _e, next) => fehlerText(next.error))
 
@@ -787,6 +830,7 @@ export const register: Register = (on, options) => {
     const l = await read($, lauf)
     const b = await read($, belegung)
     const w = await read($, werkstatt)
+    const lu = await read($, leifui)
     const pl = await read($, prueflauf)
     const zeigeRuhende = await read($, ruhendeOffen)
     const zeigeNachrichten = await read($, nachrichtenOffen)
@@ -1159,6 +1203,35 @@ export const register: Register = (on, options) => {
                   {n.text ? `: ${n.text.slice(0, 90)}` : ''}
                 </Text>
               ))}
+          </Box>
+        )}
+
+        {lu && (
+          <Box flexDirection="column">
+            <Text bold>LeifUI</Text>
+            {lu.urteil ? (
+              <Text color={lu.urteil.gesperrt ? 'error' : 'success'}>
+                {lu.urteil.gesperrt ? '✗' : '✓'} {lu.urteil.text} · {uhr(lu.urteil.zeit)}
+              </Text>
+            ) : (
+              <Text dimColor>Noch keine Verbesserungsprüfung.</Text>
+            )}
+            {(lu.urteil?.schlechter ?? []).map(z => (
+              <Text color="error" dimColor wrap="truncate-end">
+                {'  '}
+                {z}
+              </Text>
+            ))}
+            <Text dimColor>
+              {lu.vorher ? `Vorher-Messung ${uhr(lu.vorher)}` : 'Erst „Vorher messen“, dann ändern, dann prüfen.'}
+            </Text>
+            <Box flexDirection="row" gap={1} flexWrap="wrap">
+              <Button key="lu-vorher" label="Vorher messen" onPress={() => starteLauf($, 'vorher')} />
+              {lu.vorher ? (
+                <Button key="lu-pruefen" label="Verbesserung prüfen" onPress={() => starteLauf($, 'verbesserung')} />
+              ) : null}
+              <Button key="lu-vergleich" label="Vergleich" onPress={() => starteLauf($, 'vergleich')} />
+            </Box>
           </Box>
         )}
 
