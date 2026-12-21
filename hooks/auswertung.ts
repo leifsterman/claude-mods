@@ -248,3 +248,20 @@ export function kantenAus(instanzen: Instanz[]): { von: string; zu: string; anza
   }
   return aus
 }
+
+// LeifUI-Verbesserungsprüfung: Urteil aus werkzeuge/berichte/verbesserung/bericht.md
+// („**Freigabe:** …“ oder „**Gesperrt:** 2 belastbare Verschlechterung(en).“) und die
+// ersten Zeilen unter „## Schlechter“.
+export type LeifuiUrteil = { gesperrt: boolean; text: string; schlechter: string[] }
+export function leifuiUrteil(bericht: string, max = 3): LeifuiUrteil | null {
+  const kopf = bericht.match(/^\*\*(Freigabe|Gesperrt):\*\*\s*(.+)$/m)
+  if (!kopf) return null
+  const gesperrt = kopf[1] === 'Gesperrt'
+  const block = bericht.split(/^## Schlechter\s*$/m)[1]?.split(/^## /m)[0] ?? ''
+  const schlechter = block
+    .split('\n')
+    .filter(z => z.startsWith('- '))
+    .map(z => z.slice(2).replace(/\*\*/g, '').replace(/^handy\/rechts · /, '').trim())
+    .slice(0, max)
+  return { gesperrt, text: `${kopf[1]}: ${(kopf[2] ?? '').trim()}`, schlechter }
+}

@@ -57,6 +57,13 @@ export type Stand = {
   problem: string
 }
 
+export type Leifui = {
+  /** Zeitpunkt der Vorher-Messung (mtime von vorher.json), 0 keine. */
+  vorher: number
+  /** Letztes Urteil der Verbesserungsprüfung, null noch keins. */
+  urteil: { gesperrt: boolean; text: string; schlechter: string[]; zeit: number } | null
+}
+
 export type Lauf = {
   art: string
   start: number
@@ -172,6 +179,7 @@ declare module 'claude-code' {
       ruhendeOffen: boolean
       nachrichtenOffen: boolean
       werkstatt: Shaped<Werkstatt | null>
+      leifui: Shaped<Leifui | null>
       letzteAenderung: number
       nachrichtAn: string
       autoTests: boolean

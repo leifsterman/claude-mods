@@ -180,6 +180,11 @@ test('das Cockpit zeigt Git, Testzentrale und Belegung auf jeder Oberfläche', {
     expect(await ui.find({ type: 'Text', text: /leifplanner 08 - Ruhig/ })).toBeFalsy()
     expect(await ui.find({ type: 'Button', key: 'ruhende' })).toBeTruthy()
     expect(await ui.find({ type: 'Button', key: 'ws-start' })).toBeTruthy()
+    // LeifUI: ohne Vorher-Messung erst „Vorher messen“, noch kein „Verbesserung prüfen“.
+    expect(await ui.find({ type: 'Button', key: 'lu-vorher' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'lu-vergleich' })).toBeTruthy()
+    expect(await ui.find({ type: 'Button', key: 'lu-pruefen' })).toBeFalsy()
+    expect(await ui.find({ type: 'Text', text: /Erst „Vorher messen“/ })).toBeTruthy()
     // Empfehlung: passender Test ohne frischen Lauf, mit eigenem Startknopf.
     expect((await ui.find({ type: 'Button', key: 'empfohlen' }))?.props.label).toBe('▶ ui:ziele starten')
     expect(await ui.find({ type: 'Text', text: /○ ui:ziele/ })).toBeTruthy()
@@ -231,4 +236,39 @@ test('/werkstatt startet die Plugin-Werkstatt, /tests werkstatt ihre Tests', { t
   await new Promise<void>(r => setTimeout(() => r(), 500))
   expect(gestartet.some(a => a.includes('plugin-werkstatt-server.mjs'))).toBe(true)
   expect(gestartet.some(a => a.includes('test/plugin-werkstatt.test.mjs'))).toBe(true)
+})
+
+test('/leifui startet Vorher-Messung, Prüfung und Vergleich mit dem Leifplanner-App-Modul', { timeoutMs: 30000 }, async ($, on) => {
+  const gestartet: string[] = []
+  on('fs.exists', () => ({ value: true }))
+  on('fs.read', () => ({ value: '' }))
+  on('process.run', () => ({
+    value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+  on('process.spawn', async function* (_, e) {
+    gestartet.push(e.argv.join(' '))
+    yield { stream: 'stdout' as const, text: 'fertig' }
+    return { value: { code: 0, signal: null } }
+  })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('clock.now', () => ({ value: 1000 }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  expect((await $.command.run(befehl('leifui', 'vorher'))).text).toContain('Vorher messen gestartet')
+  await new Promise<void>(r => setTimeout(() => r(), 300))
+  expect((await $.command.run(befehl('leifui', ''))).text).toContain('Verbesserung prüfen gestartet')
+  await new Promise<void>(r => setTimeout(() => r(), 300))
+  expect((await $.command.run(befehl('leifui', 'vergleich'))).text).toContain('LeifUI-Vergleich gestartet')
+  await new Promise<void>(r => setTimeout(() => r(), 300))
+  expect((await $.command.run(befehl('leifui', 'quatsch'))).text).toContain('Unbekannt')
+  expect(gestartet).toEqual([
+    'node leifui/src/verbesserung.mjs --app werkzeuge/leifui-vergleich-app.mjs --ausgabe werkzeuge/berichte/verbesserung --vorher-messen',
+    'node leifui/src/verbesserung.mjs --app werkzeuge/leifui-vergleich-app.mjs --ausgabe werkzeuge/berichte/verbesserung',
+    'node leifui/src/vergleich.mjs --app werkzeuge/leifui-vergleich-app.mjs --ausgabe werkzeuge/berichte/vergleich',
+  ])
 })
